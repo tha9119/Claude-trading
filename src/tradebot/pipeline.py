@@ -46,6 +46,8 @@ from .strategies import setup_context
 
 log = logging.getLogger(__name__)
 
+LAST_BID_MAX_AGE = timedelta(minutes=15)   # older than this, an unquoted open position is valued at its stop
+
 
 @dataclass
 class CycleReport:
@@ -87,6 +89,7 @@ class Pipeline:
                                  tf_minutes=settings.bar_timeframe_minutes)
         self._history: dict[str, tuple[datetime, pd.DataFrame]] = {}
         self._last_snapshot: MarketSnapshot | None = None
+        self._last_bid: dict[str, tuple[datetime, float]] = {}   # asset -> (when, bid), for data outages
         news_provider = provider if hasattr(provider, "news") else None
         self.news_hub = NewsHub(settings.news, news_provider, journal, daily_budget_usd=settings.llm.daily_budget_usd)
 
@@ -109,8 +112,16 @@ class Pipeline:
         return PortfolioState(equity=equity, cash=cash, open_trades=open_trades, day_start_equity=day_start)
 
     def _mark(self, trade) -> float:
+        """Current value of one unit. Without a quote this cycle, the last bid seen in the past
+        LAST_BID_MAX_AGE, else the stop price: an open loss must never be hidden from the drawdown and
+        daily-loss checks by valuing the position at its entry."""
         st = self._last_snapshot.assets.get(trade.asset) if self._last_snapshot else None
-        return st.bid if st else trade.entry
+        if st:
+            return st.bid
+        seen = self._last_bid.get(trade.asset)
+        if seen and utcnow() - seen[0] <= LAST_BID_MAX_AGE:
+            return seen[1]
+        return trade.stop_price
 
     def history(self, asset: str) -> pd.DataFrame:
         """~14 days of bars for the Quant agent, refreshed hourly."""
@@ -215,9 +226,14 @@ class Pipeline:
                     self._after_close(closed, report)
                     continue
             a = snap.assets.get(t.asset)
-            if a is None:
-                continue
             held = (now - t.timestamp).total_seconds() / 60
+            if a is None:
+                # No market data for this asset this cycle. The time-stop still applies: the exit is a market
+                # order sized from broker holdings and needs no bar; the price is only the journal reference.
+                if held >= self.s.max_hold_minutes:
+                    self.journal.log_event("time_stop", f"{t.asset} time-stop without market data", "WARN")
+                    self._close(t, "time_stop", self._mark(t), report)
+                continue
             if t.side == "long" and a.bid >= t.take_profit_price:
                 self._close(t, "take_profit", a.bid, report)
             elif held >= self.s.max_hold_minutes:
@@ -226,7 +242,7 @@ class Pipeline:
     def flatten_all(self, snap: MarketSnapshot, reason: str, report: CycleReport) -> None:
         for t in self.journal.open_trades():
             a = snap.assets.get(t.asset)
-            ref = a.bid if a else t.entry
+            ref = a.bid if a else self._mark(t)
             self._close(t, f"kill_switch:{reason}", ref, report)
 
     def run_cycle(self) -> CycleReport:
@@ -237,6 +253,8 @@ class Pipeline:
 
         snap = self.market.snapshot()
         self._last_snapshot = snap
+        for asset, st in snap.assets.items():
+            self._last_bid[asset] = (snap.ts, st.bid)
         self.broker.on_market(snap)
         report.scanned = len(snap.assets)
         self.manage_positions(snap, report)

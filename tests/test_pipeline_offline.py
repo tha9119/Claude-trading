@@ -129,3 +129,45 @@ def test_shadow_book_failure_never_breaks_a_cycle(settings, monkeypatch):
     monkeypatch.setattr(p.shadow, "record_firings", boom)
     monkeypatch.setattr(p.shadow, "mark", boom)
     assert p.run_cycle().opened
+
+
+def _drop_market_data(monkeypatch, p, asset):
+    """Simulate a data outage for one asset: its bars request fails, so it is missing from the snapshot."""
+    real = p.provider.bars
+
+    def bars(a, *args, **kwargs):
+        if a == asset:
+            raise ConnectionError("simulated outage")
+        return real(a, *args, **kwargs)
+    monkeypatch.setattr(p.provider, "bars", bars)
+
+
+def test_time_stop_still_fires_when_the_assets_data_is_missing(settings, monkeypatch):
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+    p.run_cycle()
+    t = p.journal.open_trades()[0]
+    settings.max_hold_minutes = 0
+    _drop_market_data(monkeypatch, p, t.asset)
+    p.run_cycle()
+    assert t.asset not in p._last_snapshot.assets
+    closed = p.journal.get_trade(t.trade_id)
+    assert closed.status == "CLOSED" and closed.exit_reason.startswith("time_stop")
+    assert p.broker.positions().get(t.asset, 0.0) == 0.0
+
+
+def test_unquoted_position_is_never_valued_at_entry(settings, monkeypatch):
+    from datetime import timedelta
+
+    import tradebot.pipeline as pl
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+    p.run_cycle()
+    t = p.journal.open_trades()[0]
+    p._last_bid[t.asset] = (pl.utcnow(), t.entry * 0.97)          # price fell, then the data went away
+    p._last_snapshot.assets.pop(t.asset)
+    assert p._mark(t) == t.entry * 0.97
+    p._last_bid[t.asset] = (pl.utcnow() - pl.LAST_BID_MAX_AGE - timedelta(minutes=1), t.entry * 0.97)
+    assert p._mark(t) == t.stop_price < t.entry                   # stale quote: assume the worst
