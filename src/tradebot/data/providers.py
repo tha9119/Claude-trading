@@ -24,6 +24,24 @@ def closed_bars(df: pd.DataFrame, timeframe_minutes: int, now: datetime) -> pd.D
     return df[idx + pd.Timedelta(minutes=timeframe_minutes) <= now]
 
 
+def _level(q) -> tuple[float, float]:
+    """(price, size) of one order-book level. alpaca-py >= 0.45 names them price/size; older versions p/s."""
+    price = getattr(q, "price", None)
+    size = getattr(q, "size", None)
+    return float(q.p if price is None else price), float(q.s if size is None else size)
+
+
+def book_top(bids, asks) -> OrderBookTop:
+    """Best bid/ask and top-of-book depth imbalance from order-book levels, best first."""
+    if not bids or not asks:
+        return OrderBookTop(bid=0.0, ask=0.0)       # empty book: the Market Data checks flag it
+    b, a = [_level(q) for q in bids], [_level(q) for q in asks]
+    bid_depth, ask_depth = sum(s for _, s in b), sum(s for _, s in a)
+    total = bid_depth + ask_depth
+    return OrderBookTop(bid=b[0][0], ask=a[0][0], bid_size=b[0][1], ask_size=a[0][1],
+                        imbalance=(bid_depth - ask_depth) / total if total else 0.0)
+
+
 class MarketDataProvider(ABC):
     @abstractmethod
     def bars(self, asset: str, timeframe_minutes: int, limit: int | None = None,
@@ -118,12 +136,7 @@ class AlpacaProvider(MarketDataProvider):
         from alpaca.data.requests import CryptoLatestOrderbookRequest
 
         ob = self._data.get_crypto_latest_orderbook(CryptoLatestOrderbookRequest(symbol_or_symbols=asset))[asset]
-        bids, asks = ob.bids[:10], ob.asks[:10]
-        bid_depth = sum(b.s for b in bids)
-        ask_depth = sum(a.s for a in asks)
-        total = bid_depth + ask_depth
-        return OrderBookTop(bid=bids[0].p, ask=asks[0].p, bid_size=bids[0].s, ask_size=asks[0].s,
-                            imbalance=(bid_depth - ask_depth) / total if total else 0.0)
+        return book_top(ob.bids[:10], ob.asks[:10])
 
     def news(self, asset, since):
         if self._news is None:

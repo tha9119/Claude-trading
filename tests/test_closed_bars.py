@@ -45,3 +45,24 @@ def test_snapshot_never_reads_the_forming_bar(settings):
 def test_lookback_covers_the_longest_indicator_warm_up(settings):
     # ema(close, 288) with adjust=False keeps (1 - 2/289) ** n of its first value after n bars
     assert (1 - 2 / 289) ** (settings.bars_lookback - 1) < 1e-3
+
+
+def test_order_book_levels_parse_with_old_and_new_alpaca_field_names():
+    from types import SimpleNamespace as NS
+
+    from tradebot.data.providers import book_top
+    new = book_top([NS(price=100.0, size=2.0), NS(price=99.0, size=2.0)], [NS(price=101.0, size=1.0)])
+    old = book_top([NS(p=100.0, s=2.0), NS(p=99.0, s=2.0)], [NS(p=101.0, s=1.0)])
+    assert new == old
+    assert (new.bid, new.ask, new.bid_size, new.ask_size) == (100.0, 101.0, 2.0, 1.0)
+    assert abs(new.imbalance - 0.6) < 1e-9
+    assert book_top([], []).bid == 0.0          # empty book does not crash; it is flagged as bad data
+
+
+def test_alpaca_orderbook_model_parses():
+    pytest = __import__("pytest")
+    models = pytest.importorskip("alpaca.data.models.orderbooks")
+    from tradebot.data.providers import book_top
+    q = models.OrderbookQuote          # built from the API's raw keys p/s, read as .price/.size in >= 0.45
+    top = book_top([q(p=100.0, s=1.0)], [q(p=101.0, s=1.0)])
+    assert (top.bid, top.ask) == (100.0, 101.0)
