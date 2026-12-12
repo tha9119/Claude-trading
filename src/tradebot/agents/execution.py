@@ -10,7 +10,7 @@ import uuid
 
 from pydantic import BaseModel
 
-from ..brokers.base import Broker
+from ..brokers.base import TERMINAL, Broker
 from ..contracts import AssetState, OrderRequest, RiskPlan, TradeRecord, utcnow
 from .base import Agent
 
@@ -95,25 +95,31 @@ class ExecutionAgent(Agent):
 
     def exit(self, trade: TradeRecord, reason: str, reference_price: float) -> TradeRecord:
         """Close a position at market. Returns the trade CLOSED only after a real fill (or once the broker
-        confirms nothing is held). If the order fails or does not fill, the units are still held: a fresh
-        protective stop is placed and the trade stays OPEN, so a position is never left without a stop."""
+        confirms nothing is held). The resting stop is cancelled first and the cancel is confirmed, since it
+        holds the qty. If the exit then fails or does not fill, a fresh stop protects whatever is still held
+        and the trade stays OPEN: a position is never left without a stop and never loses track of one."""
         a = trade.asset
-        if trade.stop_order_id:
-            stop = self._status(trade.stop_order_id)
-            if stop and stop.status == "filled" and stop.filled_qty > 0:
-                return self.journal.close_trade(trade.trade_id, stop.avg_price, "stop", stop.fee_usd, trade.stop_price)
-            try:
-                self.broker.cancel(trade.stop_order_id)
-            except Exception as e:      # stop may still be live: leave everything as it is and retry next cycle
-                self.journal.log_event("api_error", f"exit {a}: stop cancel failed: {e}", "ERROR")
-                return trade
-            stop = self._status(trade.stop_order_id)    # it may have filled just before the cancel
-            if stop and stop.status == "filled" and stop.filled_qty > 0:
-                return self.journal.close_trade(trade.trade_id, stop.avg_price, "stop", stop.fee_usd, trade.stop_price)
-        held = self.broker.positions().get(a, 0.0)
-        qty = min(trade.position_size, held)
         side = "sell" if trade.side == "long" else "buy"
+        stop_fill = (0.0, 0.0, 0.0)          # qty, avg price, fee from a stop that (partly) filled
+        if trade.stop_order_id:
+            stop = self.broker.cancel_confirmed(trade.stop_order_id)
+            if stop is None:                 # stop may still be live: change nothing, retry next cycle
+                self.journal.log_event("api_error", f"exit {a}: stop cancel not confirmed; retry next cycle", "ERROR")
+                return trade
+            if stop.filled_qty > 0:
+                stop_fill = (stop.filled_qty, stop.avg_price, stop.fee_usd)
+            if stop.status == "filled":
+                return self.journal.close_trade(trade.trade_id, stop.avg_price, "stop", stop.fee_usd, trade.stop_price)
+        # From here the old stop is confirmed gone: every path below either closes the trade or re-protects it.
+        try:
+            held = self.broker.positions().get(a, 0.0)
+        except Exception as e:
+            self.journal.log_event("api_error", f"exit {a}: positions failed: {e}", "ERROR")
+            return self._reprotect(trade, max(0.0, trade.position_size - stop_fill[0]), side)
+        qty = min(trade.position_size, held)
         if qty <= 0:
+            if stop_fill[0] > 0:
+                return self._close_blended(trade, "stop", stop_fill, (0.0, 0.0, 0.0), reference_price)
             self.journal.log_event("reconcile", f"{a} position missing at exit", "WARN")
             return self.journal.close_trade(trade.trade_id, reference_price, f"{reason}|position_missing", 0.0,
                                             reference_price)
@@ -124,32 +130,54 @@ class ExecutionAgent(Agent):
                                                   client_order_id=f"{trade.trade_id}-out-{uuid.uuid4().hex[:6]}"))
         except Exception as e:
             self.journal.log_event("api_error", f"exit submit {a}: {e}", "ERROR")
+        if res is not None and res.status not in TERMINAL:   # still working: stop it before re-protecting
+            final = self.broker.cancel_confirmed(res.order_id)
+            if final is None:
+                self.journal.log_event("api_error", f"exit {a}: market order {res.order_id} still working; "
+                                       "retry next cycle", "ERROR")
+                self.journal.update_trade(trade.trade_id, stop_order_id="")
+                return self.journal.get_trade(trade.trade_id)
+            res = final
         filled = res.filled_qty if res else 0.0
-        if res and filled >= qty * (1 - 1e-9):
-            return self.journal.close_trade(trade.trade_id, res.avg_price, reason, res.fee_usd, reference_price)
+        mkt_fill = (filled, res.avg_price if res else 0.0, res.fee_usd if res else 0.0)
+        if filled >= qty * (1 - 1e-9):
+            return self._close_blended(trade, reason, stop_fill, mkt_fill, reference_price)
         try:
             left = min(trade.position_size, self.broker.positions().get(a, 0.0))
         except Exception:
             left = qty - filled
-        if left <= 1e-12 and res and filled > 0:      # the rest was gone already: everything held was sold
-            return self.journal.close_trade(trade.trade_id, res.avg_price, reason, res.fee_usd, reference_price)
-        self.journal.log_event("order", f"exit {a} not filled ({res.status if res else 'error'}, filled "
-                               f"{filled:.6f} of {qty:.6f}); re-protecting {left:.6f}", "ERROR",
-                               {"filled_qty": filled, "avg_price": res.avg_price if res else None})
+        if left <= 1e-12 and filled > 0:
+            return self._close_blended(trade, reason, stop_fill, mkt_fill, reference_price)
+        self.journal.log_event("api_error", f"exit {a} not filled ({res.status if res else 'error'}, filled "
+                               f"{filled:.6f} of {qty:.6f})", "ERROR", {"filled_qty": filled,
+                                                                        "avg_price": mkt_fill[1]})
+        return self._reprotect(trade, left, side)
+
+    def _reprotect(self, trade: TradeRecord, qty: float, side: str) -> TradeRecord:
+        """Place a fresh stop_limit at the trade's stop for `qty` and keep the trade OPEN."""
         stop_id = ""
-        try:
-            sr = self.broker.submit(OrderRequest(
-                asset=a, side=side, qty=left, type="stop_limit", stop_price=trade.stop_price,
-                limit_price=trade.stop_price * (0.995 if side == "sell" else 1.005), tif="gtc",
-                client_order_id=f"{trade.trade_id}-stop-{uuid.uuid4().hex[:6]}"))
-            stop_id = sr.order_id if sr.status not in ("rejected", "canceled") else ""
-        except Exception as e:
-            self.journal.log_event("api_error", f"re-protect stop {a}: {e}", "ERROR")
+        if qty > 1e-12:
+            self.journal.log_event("order", f"re-protect {trade.asset} stop {qty:.6f} @ {trade.stop_price:.6f}")
+            try:
+                sr = self.broker.submit(OrderRequest(
+                    asset=trade.asset, side=side, qty=qty, type="stop_limit", stop_price=trade.stop_price,
+                    limit_price=trade.stop_price * (0.995 if side == "sell" else 1.005), tif="gtc",
+                    client_order_id=f"{trade.trade_id}-stop-{uuid.uuid4().hex[:6]}"))
+                stop_id = sr.order_id if sr.status not in ("rejected", "canceled", "expired") else ""
+            except Exception as e:
+                self.journal.log_event("api_error", f"re-protect stop {trade.asset}: {e}", "ERROR")
         if not stop_id:
-            self.journal.log_event("api_error", f"{a} held WITHOUT a protective stop; exit retried next cycle",
-                                   "ERROR")
+            self.journal.log_event("api_error", f"{trade.asset} held WITHOUT a protective stop; exit retried "
+                                   "next cycle", "ERROR")
         self.journal.update_trade(trade.trade_id, stop_order_id=stop_id)
         return self.journal.get_trade(trade.trade_id)
+
+    def _close_blended(self, trade: TradeRecord, reason: str, stop_fill, mkt_fill, reference_price: float):
+        """Close at the volume-weighted price of a partly filled stop and the market exit, with both fees."""
+        q = stop_fill[0] + mkt_fill[0]
+        px = (stop_fill[0] * stop_fill[1] + mkt_fill[0] * mkt_fill[1]) / q if q > 0 else reference_price
+        why = reason if mkt_fill[0] > 0 else "stop"
+        return self.journal.close_trade(trade.trade_id, px, why, stop_fill[2] + mkt_fill[2], reference_price)
 
     def _status(self, order_id: str):
         try:

@@ -243,3 +243,85 @@ def test_stop_filled_before_exit_is_journaled_as_the_stop(settings, monkeypatch)
     p.broker._fill(t.stop_order_id, req, t.stop_price)           # stop fills between checks
     closed = p.execution.exit(t, "time_stop", t.entry)
     assert closed.status == "CLOSED" and closed.exit_reason == "stop" and closed.exit == t.stop_price
+
+
+class _ScriptedBroker:
+    """Wraps the simulated broker to inject one failure mode at a time."""
+
+    def __init__(self, inner, **faults):
+        self.inner, self.faults, self.calls = inner, faults, 0
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def positions(self):
+        self.calls += 1
+        if self.faults.get("positions_raise"):
+            raise ConnectionError("positions down")
+        return self.inner.positions()
+
+    def cancel_confirmed(self, order_id, timeout_s=0.0, poll_s=0.0):
+        if self.faults.get("cancel_unconfirmed"):
+            return None
+        return self.inner.cancel_confirmed(order_id, timeout_s=0.0, poll_s=0.0)
+
+    def submit(self, req):
+        from tradebot.contracts import OrderResult
+        if req.type == "market" and self.faults.get("market_accepted"):
+            self.inner.orders["pending"] = OrderResult(order_id="pending", status="new")    # still working
+            return self.inner.orders["pending"]
+        return self.inner.submit(req)
+
+
+def _open_one(settings, monkeypatch):
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+    p.run_cycle()
+    return p, p.journal.open_trades()[0]
+
+
+def test_positions_failing_after_the_cancel_still_reprotects(settings, monkeypatch):
+    p, t = _open_one(settings, monkeypatch)
+    p.execution.broker = _ScriptedBroker(p.broker, positions_raise=True)
+    after = p.execution.exit(t, "time_stop", t.entry)
+    assert after.status == "OPEN" and after.stop_order_id not in ("", t.stop_order_id)
+    assert p.broker.order_status(after.stop_order_id).status == "new"
+
+
+def test_unconfirmed_cancel_changes_nothing(settings, monkeypatch):
+    p, t = _open_one(settings, monkeypatch)
+    p.execution.broker = _ScriptedBroker(p.broker, cancel_unconfirmed=True)
+    after = p.execution.exit(t, "time_stop", t.entry)
+    assert after.status == "OPEN" and after.stop_order_id == t.stop_order_id
+    assert p.broker.positions()[t.asset] > 0
+
+
+def test_market_exit_left_working_is_cancelled_then_reprotected(settings, monkeypatch):
+    p, t = _open_one(settings, monkeypatch)
+    p.execution.broker = _ScriptedBroker(p.broker, market_accepted=True)
+    after = p.execution.exit(t, "time_stop", t.entry)
+    assert p.broker.order_status("pending").status == "canceled"
+    assert after.status == "OPEN" and p.broker.order_status(after.stop_order_id).status == "new"
+
+
+def test_a_dead_stop_is_not_protection(settings, monkeypatch):
+    p, t = _open_one(settings, monkeypatch)
+    p.broker.cancel(t.stop_order_id)                 # broker cancelled or expired the stop by itself
+    p.run_cycle()
+    assert p.journal.get_trade(t.trade_id).status == "CLOSED"
+    assert p.journal.get_trade(t.trade_id).exit_reason == "unprotected"
+
+
+def test_failed_exits_do_not_count_as_orders(settings, monkeypatch):
+    p, t = _open_one(settings, monkeypatch)
+    settings.max_hold_minutes = 0
+    p.execution.broker = _FailingExitBroker(p.broker, "reject")
+    def orders_for(asset):
+        return p.journal._one("SELECT COUNT(*) FROM events WHERE kind = 'order' AND message LIKE ?",
+                              (f"% {asset} %",))[0]
+    before = orders_for(t.asset)
+    p.run_cycle()
+    # one exit attempt + one re-protect stop are real orders; the failure itself is an api_error
+    assert orders_for(t.asset) - before == 2
+    assert p.journal.count_events("api_error", t.timestamp) >= 1

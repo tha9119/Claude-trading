@@ -244,6 +244,11 @@ class Pipeline:
                 closed = self.journal.close_trade(t.trade_id, st.avg_price, "stop", st.fee_usd, t.stop_price)
                 self._after_close(closed, report)
                 return
+            if st.status in ("canceled", "expired", "rejected"):   # the stop is gone: it protects nothing
+                self.journal.log_event("reconcile", f"{t.asset} stop {st.status}; position unprotected", "ERROR")
+                q = self._quote(snap, t.asset)
+                self._close(t, "unprotected", q.bid if q else self._mark(t), report)   # exit() books any fill
+                return
         a = self._quote(snap, t.asset)
         held = (now - t.timestamp).total_seconds() / 60
         if a is None:
