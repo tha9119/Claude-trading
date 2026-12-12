@@ -255,11 +255,12 @@ class Journal:
             self.db.commit()
             return cur.rowcount
 
-    def advance_shadow(self, asset: str, setup: str, signal_ts: str, rank: int, stage: str,
+    def advance_shadow(self, asset: str, setup: str, latest_ts: str, earliest_ts: str, rank: int, stage: str,
                        confidence: Optional[float]) -> None:
         self._write("UPDATE shadow SET stage = ?, stage_rank = ?, confidence = COALESCE(?, confidence) "
-                    "WHERE asset = ? AND setup = ? AND signal_ts = ? AND stage_rank <= ?",
-                    (stage, rank, confidence, asset, setup, signal_ts, rank))
+                    "WHERE id = (SELECT id FROM shadow WHERE asset = ? AND setup = ? AND signal_ts <= ? "
+                    "AND signal_ts >= ? ORDER BY signal_ts DESC LIMIT 1) AND stage_rank <= ?",
+                    (stage, rank, confidence, asset, setup, latest_ts, earliest_ts, rank))
 
     def pending_shadow(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM shadow WHERE status = 'PENDING' ORDER BY signal_ts, id")
@@ -270,12 +271,16 @@ class Journal:
         self._write(f"UPDATE shadow SET {sets} WHERE id = ?", [*fields.values(), row_id])
 
     def last_shadow_exit(self, asset: str, setup: str) -> Optional[str]:
-        r = self._one("SELECT MAX(exit_ts) FROM shadow WHERE asset = ? AND setup = ? AND status = 'SETTLED'",
-                      (asset, setup))
+        r = self._one("SELECT MAX(exit_ts) FROM shadow WHERE asset = ? AND setup = ? "
+                      "AND status IN ('SETTLED', 'EXPIRED')", (asset, setup))
         return r[0] if r else None
 
     def settled_shadow(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM shadow WHERE status = 'SETTLED' ORDER BY signal_ts")
+
+    def expired_shadow_counts(self) -> dict[str, int]:
+        return {r[0]: int(r[1]) for r in self._all("SELECT setup, COUNT(*) FROM shadow WHERE status = 'EXPIRED' "
+                                                     "GROUP BY setup")}
 
     def shadow_counts(self) -> dict[str, int]:
         return {r[0]: int(r[1]) for r in self._all("SELECT status, COUNT(*) FROM shadow GROUP BY status")}

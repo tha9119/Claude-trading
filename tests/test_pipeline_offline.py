@@ -1,6 +1,8 @@
 """End-to-end cycles with synthetic data, the simulated broker and no LLM (deterministic heuristics)."""
 from datetime import datetime, timezone
 
+import pandas as pd
+
 from tradebot.brokers.simulated import SimulatedBroker
 from tradebot.data.providers import SyntheticProvider
 from tradebot.journal import Journal
@@ -103,16 +105,17 @@ def test_time_stop_closes_and_post_trade_runs(settings, monkeypatch):
         assert closed.post_trade.get("attribution") is not None
 
 
-def test_cycle_fills_the_shadow_book_with_pipeline_stages(settings, monkeypatch):
+def test_cycle_fills_the_shadow_book_from_closed_bars(settings, monkeypatch):
     fire_setups(monkeypatch, settings)
     p = build(settings)
     force_validate(p)
     p.run_cycle()
+    snap = p._last_snapshot
     rows = p.journal.pending_shadow()
-    assert {r["asset"] for r in rows} == set(p._last_snapshot.assets)   # every firing, traded or not
-    traded = {r["asset"] for r in rows if r["stage"] == "traded"}
-    assert traded == {t.asset for t in p.journal.open_trades()}
-    assert all(r["confidence"] is not None for r in rows if r["stage"] in ("candidate", "approve", "traded"))
+    assert rows and {r["asset"] for r in rows} <= set(snap.assets)
+    for r in rows:
+        bars = snap.bars[r["asset"]]
+        assert pd.Timestamp(r["signal_ts"]) in bars.index      # a real bar the rules fired on
 
 
 def test_shadow_book_failure_never_breaks_a_cycle(settings, monkeypatch):

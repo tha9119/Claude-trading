@@ -6,7 +6,8 @@ from tradebot.contracts import AssetState, MarketSnapshot, utcnow
 from tradebot.data.providers import SyntheticProvider
 from tradebot.indicators import atr
 from tradebot.journal import Journal
-from tradebot.settlement import ShadowBook, calibration, forward_stats, report_lines
+from tradebot.settlement import (RECORD_LOOKBACK_BARS, ShadowBook, calibration, closed_bars, forward_stats,
+                                 report_lines)
 from tradebot.strategies import SETUPS
 
 FEE, SLIP = 25, 5
@@ -74,22 +75,81 @@ def test_firing_older_than_the_bars_expires_instead_of_guessing():
     assert ShadowBook(j, FEE, SLIP).settle({"ETH/USD": df})["EXPIRED"] == 1
 
 
-def test_record_is_idempotent_and_stage_only_moves_forward():
-    df = _bars(n=300)
-    snap = MarketSnapshot(ts=utcnow(), assets={"ETH/USD": _state("ETH/USD", df, ["trend_pullback", "vwap_reclaim"])},
-                          bars={"ETH/USD": df})
+def _snap(df, now, data_ok=True):
+    return MarketSnapshot(ts=now, assets={"ETH/USD": _state("ETH/USD", df, []).model_copy(
+        update={"data_ok": data_ok})}, bars={"ETH/USD": df})
+
+
+def _expected_firings(df):
+    return {(df.index[i].isoformat(), name) for name, s in SETUPS.items()
+            for i in range(len(df) - RECORD_LOOKBACK_BARS, len(df)) if bool(s.rule(df).fillna(False).iloc[i])}
+
+
+def test_records_every_closed_bar_firing_from_the_rules_and_is_idempotent():
+    df = _bars(n=2000)
+    now = df.index[-1] + pd.Timedelta(minutes=5)          # the last bar has just closed
     j = Journal(":memory:")
     book = ShadowBook(j, FEE, SLIP)
-    assert book.record_firings(snap, {"vwap_reclaim"}) == 2
-    assert book.record_firings(snap, {"vwap_reclaim"}) == 0
-    ts = df.index[-1].to_pydatetime()
-    book.mark("ETH/USD", "vwap_reclaim", ts, "candidate", 0.62)
-    book.mark("ETH/USD", "vwap_reclaim", ts, "traded")
-    book.mark("ETH/USD", "vwap_reclaim", ts, "pass")       # a later, lower stage never overwrites
-    rows = {r["setup"]: r for r in j.pending_shadow()}
-    assert rows["vwap_reclaim"]["stage"] == "traded" and rows["vwap_reclaim"]["confidence"] == 0.62
-    assert rows["vwap_reclaim"]["validated"] == 1 and rows["trend_pullback"]["validated"] == 0
-    assert rows["trend_pullback"]["stage"] == "fired"
+    added = book.record_firings(_snap(df, now), {"vwap_reclaim"})
+    rows = j.pending_shadow()
+    assert {(pd.Timestamp(r["signal_ts"]).isoformat(), r["setup"]) for r in rows} == _expected_firings(df)
+    assert added == len(rows) > 0
+    assert all(r["validated"] == (r["setup"] == "vwap_reclaim") for r in rows)
+    assert book.record_firings(_snap(df, now), {"vwap_reclaim"}) == 0
+
+
+def test_forming_bar_is_never_recorded():
+    df = _bars(n=2000)
+    now = df.index[-1] + pd.Timedelta(minutes=2)          # last bar still forming
+    assert len(closed_bars(df, 5, now)) == len(df) - 1
+    j = Journal(":memory:")
+    ShadowBook(j, FEE, SLIP).record_firings(_snap(df, now), set())
+    assert all(pd.Timestamp(r["signal_ts"]) < df.index[-1] for r in j.pending_shadow())
+
+
+def test_a_skipped_cycle_loses_no_firing():
+    df = _bars(n=2000)
+    j = Journal(":memory:")
+    book = ShadowBook(j, FEE, SLIP)
+    book.record_firings(_snap(df.iloc[:-6], df.index[-7] + pd.Timedelta(minutes=5)), set())
+    book.record_firings(_snap(df, df.index[-1] + pd.Timedelta(minutes=5)), set())   # 5 cycles missed
+    got = {(pd.Timestamp(r["signal_ts"]).isoformat(), r["setup"]) for r in j.pending_shadow()}
+    assert _expected_firings(df) <= got
+
+
+def test_bad_data_assets_are_skipped():
+    df = _bars(n=2000)
+    j = Journal(":memory:")
+    ShadowBook(j, FEE, SLIP).record_firings(_snap(df, df.index[-1] + pd.Timedelta(minutes=5), False), set())
+    assert j.pending_shadow() == []
+
+
+def test_mark_finds_the_closed_bar_and_stage_only_moves_forward():
+    j = Journal(":memory:")
+    book = ShadowBook(j, FEE, SLIP)
+    t0 = pd.Timestamp("2026-12-01 10:00", tz="UTC")
+    j.add_shadow(t0.isoformat(), "ETH/USD", "vwap_reclaim", 1, 1.0)
+    forming = (t0 + pd.Timedelta(minutes=5)).to_pydatetime()   # live pipeline read the next, forming bar
+    book.mark("ETH/USD", "vwap_reclaim", forming, "candidate", 0.62)
+    book.mark("ETH/USD", "vwap_reclaim", forming, "traded")
+    book.mark("ETH/USD", "vwap_reclaim", forming, "pass")       # a later, lower stage never overwrites
+    book.mark("ETH/USD", "vwap_reclaim", (t0 + pd.Timedelta(minutes=15)).to_pydatetime(), "reject")  # too late
+    r = j.pending_shadow()[0]
+    assert r["stage"] == "traded" and r["confidence"] == 0.62
+
+
+def test_expired_firing_blocks_its_hold_window_like_the_backtest():
+    df = _bars(n=300)
+    setup = SETUPS["vwap_reclaim"]
+    j = Journal(":memory:")
+    gone = df.index[0] - pd.Timedelta(minutes=5 * 3)
+    j.add_shadow(gone.isoformat(), "ETH/USD", setup.name, 0, 1.0)
+    inside = gone + pd.Timedelta(minutes=5 * (setup.max_hold_bars - 1))    # within its window: skipped
+    after = gone + pd.Timedelta(minutes=5 * (setup.max_hold_bars + 1))
+    j.add_shadow(inside.isoformat(), "ETH/USD", setup.name, 0, 1.0)
+    j.add_shadow(after.isoformat(), "ETH/USD", setup.name, 0, 1.0)
+    counts = ShadowBook(j, FEE, SLIP).settle({"ETH/USD": df})
+    assert counts == {"SETTLED": 1, "OVERLAP": 1, "EXPIRED": 1}
 
 
 def test_alpha_against_btc_and_report():
@@ -102,7 +162,7 @@ def test_alpha_against_btc_and_report():
     assert rows and all(r["alpha_bps"] == r["ret_bps"] - r["bench_bps"] for r in rows)
     j.db.execute("UPDATE shadow SET confidence = 0.6")
     stats = forward_stats(j)
-    assert stats[0].n == len(rows)
+    assert stats[0].trades == len(rows) and stats[0].bars == len({r["signal_ts"] for r in rows})
     cal = calibration(j)
     assert cal["n"] == len(rows) and 0 <= cal["brier"] <= 1
     text = "\n".join(report_lines(j))

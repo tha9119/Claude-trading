@@ -184,7 +184,7 @@ def main(argv: list[str] | None = None) -> None:
         cmd_report(p)
     elif args.cmd == "shadow":
         from .settlement import report_lines
-        print("\n".join(report_lines(p.journal)))
+        print("\n".join(report_lines(p.journal, p.s.costs.sim_slippage_bps)))
     elif args.cmd == "export":
         print(f"exported {p.journal.export_csv(args.path)} trades to {args.path}")
     elif args.cmd == "llm-check":

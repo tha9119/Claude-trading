@@ -34,7 +34,9 @@ from .strategies import SETUPS
 BENCHMARK = "BTC/USD"
 # How far a firing got through the pipeline; a stage only ever moves forward.
 STAGES = ("fired", "pass", "candidate", "reject", "approve", "traded")
-MIN_SAMPLE = 30     # below this a per-setup figure is noise, and the report says so
+MIN_SAMPLE = 40     # distinct signal bars; below this a per-setup figure is noise, and the report says so
+RECORD_LOOKBACK_BARS = 12   # closed bars scanned each cycle, so a slow or skipped cycle loses no firing
+STRESS_SLIPPAGE_BPS = 15    # per side, for the stressed expectancy column (live entries may slip up to 20)
 
 
 def _ts(x) -> pd.Timestamp:
@@ -46,34 +48,51 @@ def _utc_index(index: pd.Index) -> pd.DatetimeIndex:
     return index.tz_convert("UTC") if index.tz is not None else index.tz_localize("UTC")
 
 
+def closed_bars(df: pd.DataFrame, tf_minutes: int, now: datetime) -> pd.DataFrame:
+    """Only bars that have closed by `now` (a bar is stamped with its open time); a forming bar is dropped."""
+    idx = _utc_index(df.index)
+    return df[idx + pd.Timedelta(minutes=tf_minutes) <= _ts(now)]
+
+
 class ShadowBook:
-    def __init__(self, journal: Journal, fee_bps: float, slippage_bps: float, benchmark: str = BENCHMARK):
+    def __init__(self, journal: Journal, fee_bps: float, slippage_bps: float, benchmark: str = BENCHMARK,
+                 tf_minutes: int = 5):
         self.journal = journal
         self.fee, self.slip = fee_bps / 1e4, slippage_bps / 1e4
         self.benchmark = benchmark
+        self.tf = tf_minutes
 
     # ------------------------------------------------------------ record
     def record_firings(self, snap: MarketSnapshot, validated: set[str]) -> int:
-        """One row per (asset, setup, signal bar). Seeing the same bar again next cycle is a no-op."""
+        """Every firing on the last RECORD_LOOKBACK_BARS closed bars, one row per (asset, setup, bar).
+        Rules run on closed bars only, as in the backtest, so a firing seen on a forming bar that is gone by
+        the close is not recorded. Re-seeing a bar is a no-op. Assets with bad data are skipped."""
         added = 0
         for asset, st in snap.assets.items():
             df = snap.bars.get(asset)
-            if df is None or df.empty or not st.active_setups:
+            if df is None or df.empty or not st.data_ok:
                 continue
-            a = float(atr(df).iloc[-1])
-            if not math.isfinite(a) or a <= 0:
+            df = closed_bars(df, self.tf, snap.ts)
+            if len(df) < 60:
                 continue
-            signal_ts = _ts(df.index[-1]).isoformat()
-            for setup in st.active_setups:
-                if setup not in SETUPS:
-                    continue
-                added += self.journal.add_shadow(signal_ts, asset, setup, int(setup in validated), a)
+            a = atr(df)
+            for name, setup in SETUPS.items():
+                fired = setup.rule(df).fillna(False).astype(bool).iloc[-RECORD_LOOKBACK_BARS:]
+                for ts in fired.index[fired.to_numpy()]:
+                    ai = float(a.loc[ts])
+                    if math.isfinite(ai) and ai > 0:
+                        added += self.journal.add_shadow(_ts(ts).isoformat(), asset, name,
+                                                         int(name in validated), ai)
         return added
 
     def mark(self, asset: str, setup: str, signal_ts: datetime, stage: str,
              confidence: Optional[float] = None) -> None:
-        self.journal.advance_shadow(asset, setup, _ts(signal_ts).isoformat(), STAGES.index(stage), stage,
-                                    confidence)
+        """Tag the newest recorded firing of `setup` at or one bar before `signal_ts` (the live pipeline may
+        have read a forming bar, which the shadow book records as the closed bar before it)."""
+        ts = _ts(signal_ts)
+        self.journal.advance_shadow(asset, setup, ts.isoformat(),
+                                    (ts - pd.Timedelta(minutes=self.tf)).isoformat(),
+                                    STAGES.index(stage), stage, confidence)
 
     # ------------------------------------------------------------ settle
     def settle(self, bars: dict[str, pd.DataFrame]) -> dict[str, int]:
@@ -95,7 +114,12 @@ class ShadowBook:
             sig = _ts(r["signal_ts"])
             idx = _utc_index(df.index)
             if sig < idx[0] or sig not in idx:
-                self.journal.finish_shadow(r["id"], "EXPIRED")
+                # Unknown outcome. Block this setup for its full hold window, as if it had been held to the
+                # time-stop, so later firings the backtest would have skipped are not settled instead.
+                # Same text form as BTTrade.exit_ts, so MAX(exit_ts) compares like with like.
+                blocked = str(sig + pd.Timedelta(minutes=self.tf * setup.max_hold_bars))
+                self.journal.finish_shadow(r["id"], "EXPIRED", exit_ts=blocked)
+                last_exit[key] = blocked
                 counts["EXPIRED"] += 1
                 continue
             i = idx.get_loc(sig)
@@ -137,26 +161,41 @@ class ShadowBook:
 @dataclass
 class SetupForward:
     setup: str
-    n: int
+    trades: int
+    bars: int                   # distinct signal bars: the sample size the t-stat uses
+    traded: int                 # firings the bot actually took
     validated_share: float
+    expired_share: float        # of this setup's finished firings, those whose outcome is unknown
     win_rate: float
     expectancy_bps: float
+    stressed_bps: float         # expectancy at STRESS_SLIPPAGE_BPS per side
     t_stat: float
     alpha_bps: Optional[float]
 
 
-def forward_stats(journal: Journal) -> list[SetupForward]:
+def forward_stats(journal: Journal, sim_slippage_bps: float = 5.0) -> list[SetupForward]:
     rows = journal.settled_shadow()
+    expired = journal.expired_shadow_counts()
+    extra = 2 * max(0.0, STRESS_SLIPPAGE_BPS - sim_slippage_bps)
     out = []
     for name in sorted({r["setup"] for r in rows}):
         rs = [r for r in rows if r["setup"] == name]
         rets = np.array([r["ret_bps"] for r in rs])
+        # The same setup often fires on several correlated coins on one bar: one observation per bar.
+        by_bar: dict[str, list[float]] = {}
+        for r in rs:
+            by_bar.setdefault(r["signal_ts"], []).append(r["ret_bps"])
+        bar_means = np.array([np.mean(v) for v in by_bar.values()])
+        sd = bar_means.std(ddof=1) if len(bar_means) > 1 else 0.0
         alphas = [r["alpha_bps"] for r in rs if r["alpha_bps"] is not None]
-        sd = rets.std(ddof=1) if len(rets) > 1 else 0.0
+        n_exp = expired.get(name, 0)
         out.append(SetupForward(
-            setup=name, n=len(rs), validated_share=float(np.mean([r["validated"] for r in rs])),
+            setup=name, trades=len(rs), bars=len(bar_means), traded=sum(r["stage"] == "traded" for r in rs),
+            validated_share=float(np.mean([r["validated"] for r in rs])),
+            expired_share=n_exp / (n_exp + len(rs)),
             win_rate=float((rets > 0).mean()), expectancy_bps=float(rets.mean()),
-            t_stat=float(rets.mean() / sd * math.sqrt(len(rets))) if sd > 0 else 0.0,
+            stressed_bps=float(rets.mean() - extra),
+            t_stat=float(bar_means.mean() / sd * math.sqrt(len(bar_means))) if sd > 0 else 0.0,
             alpha_bps=float(np.mean(alphas)) if alphas else None))
     return out
 
@@ -177,16 +216,22 @@ def calibration(journal: Journal, edges=(0.0, 0.4, 0.5, 0.6, 0.7, 1.01)) -> dict
     return {"n": len(rows), "brier": float(((p - hit) ** 2).mean()), "buckets": buckets}
 
 
-def report_lines(journal: Journal) -> list[str]:
+def report_lines(journal: Journal, sim_slippage_bps: float = 5.0) -> list[str]:
     counts = journal.shadow_counts()
     lines = [f"shadow book: {sum(counts.values())} firings "
              + " ".join(f"{k}={v}" for k, v in sorted(counts.items())),
-             "net of fees+slippage, same fill rules as the backtest; alpha = vs holding BTC over the same window"]
-    for s in forward_stats(journal):
-        flag = "" if s.n >= MIN_SAMPLE else f"  (n<{MIN_SAMPLE}: noise)"
+             f"exp: net of fees + {sim_slippage_bps:g}bps slippage/side, same fill rules as the backtest; "
+             f"stress: at {STRESS_SLIPPAGE_BPS}bps/side",
+             "alpha: vs holding BTC over the same window, gross (no costs), so it is conservative; "
+             "BTC/USD rows are measured against themselves",
+             f"t: per distinct signal bar; {len(SETUPS)} setups are compared, so one t above 2 can be chance"]
+    for s in forward_stats(journal, sim_slippage_bps):
+        flag = "" if s.bars >= MIN_SAMPLE else f"  (bars<{MIN_SAMPLE}: noise)"
         alpha = "n/a" if s.alpha_bps is None else f"{s.alpha_bps:+.1f}"
-        lines.append(f"  {s.setup:22} n={s.n:4d} win={s.win_rate:5.1%} exp={s.expectancy_bps:+7.1f}bps "
-                     f"t={s.t_stat:+5.2f} alpha={alpha}bps validated={s.validated_share:4.0%}{flag}")
+        lines.append(f"  {s.setup:22} trades={s.trades:4d} bars={s.bars:4d} win={s.win_rate:5.1%} "
+                     f"exp={s.expectancy_bps:+7.1f} stress={s.stressed_bps:+7.1f}bps t={s.t_stat:+5.2f} "
+                     f"alpha={alpha}bps traded={s.traded} validated={s.validated_share:4.0%} "
+                     f"expired={s.expired_share:4.0%}{flag}")
     cal = calibration(journal)
     if cal["n"]:
         lines.append(f"orchestrator calibration: n={cal['n']} brier={cal['brier']:.3f} (0.25 = coin flip)")

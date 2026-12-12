@@ -83,7 +83,8 @@ class Pipeline:
         self.kill = KillSwitchAgent(ctx, broker)
         self.post_trade = PostTradeAgent(ctx)
         self.paper = PaperTradingAgent(ctx)
-        self.shadow = ShadowBook(journal, settings.costs.taker_fee_bps, settings.costs.sim_slippage_bps)
+        self.shadow = ShadowBook(journal, settings.costs.taker_fee_bps, settings.costs.sim_slippage_bps,
+                                 tf_minutes=settings.bar_timeframe_minutes)
         self._history: dict[str, tuple[datetime, pd.DataFrame]] = {}
         self._last_snapshot: MarketSnapshot | None = None
         news_provider = provider if hasattr(provider, "news") else None
