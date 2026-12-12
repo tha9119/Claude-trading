@@ -71,6 +71,8 @@ class ExecutionAgent(Agent):
                 asset=cand.asset, side="sell" if side == "buy" else "buy", qty=qty, type="stop_limit",
                 stop_price=stop, limit_price=stop * (0.995 if side == "buy" else 1.005), tif="gtc",
                 client_order_id=f"{trade_id}-stop"))
+            if stop_res.status in ("rejected", "canceled", "expired"):
+                raise RuntimeError(f"stop {stop_res.status}")
             stop_id = stop_res.order_id
         except Exception as e:   # no protective stop => close immediately, never hold naked
             self.journal.log_event("api_error", f"stop submit failed {cand.asset}: {e}; flattening", "ERROR")

@@ -325,3 +325,20 @@ def test_failed_exits_do_not_count_as_orders(settings, monkeypatch):
     # one exit attempt + one re-protect stop are real orders; the failure itself is an api_error
     assert orders_for(t.asset) - before == 2
     assert p.journal.count_events("api_error", t.timestamp) >= 1
+
+
+def test_rejected_entry_stop_flattens_at_once(settings, monkeypatch):
+    from tradebot.contracts import OrderResult
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+    real = p.broker.submit
+
+    def submit(req):
+        if req.type == "stop_limit":
+            return OrderResult(order_id="dead", status="rejected")     # rejected without raising, as Alpaca can
+        return real(req)
+    monkeypatch.setattr(p.broker, "submit", submit)
+    p.run_cycle()
+    assert p.journal.open_trades() == []
+    assert p.broker.positions() == {}                                   # never held without a stop
