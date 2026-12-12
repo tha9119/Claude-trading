@@ -110,6 +110,9 @@ class Journal:
         self._lock = threading.RLock()   # intelligence-layer agents run in threads and share this connection
         with self._lock:
             self.db.executescript(_SCHEMA)
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(shadow)")}
+            if "data_ok" not in cols:       # shadow table from before the data_ok flag
+                self.db.execute("ALTER TABLE shadow ADD COLUMN data_ok INTEGER NOT NULL DEFAULT 1")
             self.db.commit()
 
     def _write(self, sql: str, args=()) -> None:

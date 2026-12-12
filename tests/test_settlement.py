@@ -159,6 +159,8 @@ def test_mark_on_a_forming_bar_never_tags_an_earlier_firing():
     rows = {(pd.Timestamp(r["signal_ts"]), r["setup"]): r for r in j.pending_shadow()}
     assert rows[(forming, "vwap_reclaim")]["confidence"] == 0.6
     assert rows[(df.index[-2], "trend_pullback")]["confidence"] is None
+    assert all(k[1] != "vwap_reclaim" for k in book._pending)
+    book._apply_pending(forming + pd.Timedelta(minutes=5 * 14))     # unfired marks expire after the lookback
     assert book._pending == {}
 
 
@@ -202,3 +204,35 @@ def test_alpha_against_btc_and_report():
     assert cal["n"] == len(rows) and 0 <= cal["brier"] <= 1
     text = "\n".join(report_lines(j))
     assert "vwap_reclaim" in text and "calibration" in text
+
+
+def test_held_mark_survives_a_data_outage_then_expires():
+    j = Journal(":memory:")
+    book = ShadowBook(j, FEE, SLIP)
+    t = pd.Timestamp("2026-12-01 10:00", tz="UTC")
+    book.mark("ETH/USD", "vwap_reclaim", t.to_pydatetime(), "candidate", 0.55)    # bar T forming
+    book._apply_pending(t + pd.Timedelta(minutes=10))     # T closed, but no bars came back: keep the mark
+    assert book._pending
+    j.add_shadow(t.isoformat(), "ETH/USD", "vwap_reclaim", 0, 1.0)   # recorded on a later cycle
+    book._apply_pending(t + pd.Timedelta(minutes=15))
+    assert not book._pending and j.pending_shadow()[0]["confidence"] == 0.55
+    book.mark("ETH/USD", "momentum_breakout", t.to_pydatetime(), "candidate", 0.5)  # T never fires for it
+    book._apply_pending(t + pd.Timedelta(minutes=5 * 14))
+    assert not book._pending
+
+
+def test_old_shadow_table_is_migrated(tmp_path):
+    import sqlite3
+    path = tmp_path / "j.sqlite"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE shadow (id INTEGER PRIMARY KEY AUTOINCREMENT, signal_ts TEXT NOT NULL, "
+               "asset TEXT NOT NULL, setup TEXT NOT NULL, validated INTEGER NOT NULL, atr REAL NOT NULL, "
+               "recorded_at TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'fired', stage_rank INTEGER NOT NULL "
+               "DEFAULT 0, confidence REAL, status TEXT NOT NULL DEFAULT 'PENDING', entry_ts TEXT, exit_ts TEXT, "
+               "entry REAL, exit REAL, exit_reason TEXT, ret_bps REAL, r_multiple REAL, bars_held INTEGER, "
+               "bench_bps REAL, alpha_bps REAL, settled_at TEXT, UNIQUE (asset, setup, signal_ts))")
+    db.commit()
+    db.close()
+    j = Journal(path)
+    assert j.add_shadow("2026-12-01T10:00:00+00:00", "ETH/USD", "vwap_reclaim", 0, 1.0) == 1
+    assert j.pending_shadow()[0]["data_ok"] == 1

@@ -107,12 +107,17 @@ class ShadowBook:
             self._pending[key] = (prev[0], confidence)
 
     def _apply_pending(self, now: datetime) -> None:
-        for key in list(self._pending):
+        """Apply a held mark once its bar's firing is recorded. A bar that closed during a data outage is
+        recorded on a later cycle (recording looks back RECORD_LOOKBACK_BARS), so the mark waits that long
+        and is dropped only after: by then the bar either fired and was recorded, or did not fire."""
+        for key, (stage, conf) in list(self._pending.items()):
             asset, setup, ts = key
             if _ts(ts) + pd.Timedelta(minutes=self.tf) > _ts(now):     # bar not closed yet
                 continue
-            stage, conf = self._pending.pop(key)
-            self.journal.advance_shadow(asset, setup, ts, STAGES.index(stage), stage, conf)
+            if self.journal.advance_shadow(asset, setup, ts, STAGES.index(stage), stage, conf):
+                del self._pending[key]
+            elif _ts(ts) + pd.Timedelta(minutes=self.tf * (RECORD_LOOKBACK_BARS + 1)) <= _ts(now):
+                del self._pending[key]
 
     # ------------------------------------------------------------ settle
     def settle(self, bars: dict[str, pd.DataFrame], now: Optional[datetime] = None) -> dict[str, int]:
