@@ -149,6 +149,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("cycle")
     sub.add_parser("run")
     sub.add_parser("report")
+    sub.add_parser("shadow", help="forward results of every setup firing, traded or not")
     sub.add_parser("reset-halt")
     sub.add_parser("llm-check")
     sub.add_parser("notify-test")
@@ -181,6 +182,9 @@ def main(argv: list[str] | None = None) -> None:
         p.run_forever()
     elif args.cmd == "report":
         cmd_report(p)
+    elif args.cmd == "shadow":
+        from .settlement import report_lines
+        print("\n".join(report_lines(p.journal)))
     elif args.cmd == "export":
         print(f"exported {p.journal.export_csv(args.path)} trades to {args.path}")
     elif args.cmd == "llm-check":

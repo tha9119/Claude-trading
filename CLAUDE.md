@@ -37,7 +37,12 @@ Kill-Switch → for each asset where a **backtest-validated setup is firing**: T
 Flow, Fundamental in parallel, then Replication (reads their votes) → Orchestrator fusion (Opus, only if weighted vote ≥ prefilter) →
 Risk (LLM proposal + `guardrails.check_trade`) → Portfolio (subset/order) → guardrails re-check →
 Execution (IOC marketable limit + resting stop at broker) → Journal. Paper mode: Paper-Trading Agent updates
-the promotion verdict.
+the promotion verdict. Alongside, the **shadow book** (`settlement.py`) records every setup firing (validated or
+not, traded or not), tags how far it got (fired/pass/candidate/reject/approve/traded + Orchestrator confidence) and,
+once its hold window closes, settles it from the snapshot's bars with `backtest.simulate_trade` (identical fill
+rules), vs holding BTC. Measurement only: never feeds sizing, guardrails, the Backtest gate or promotion; no LLM or
+extra API calls; errors are logged and never break a cycle. `tradebot shadow` prints forward stats per setup and
+Orchestrator calibration (Brier, confidence buckets vs TP-first rate).
 
 ## Agents (`src/tradebot/agents/`)
 | Agent | File | Model | Output |
@@ -89,7 +94,7 @@ tradebot --mode simulated --offline validate   # backtest gate on synthetic data
 tradebot --mode simulated --offline cycle      # one offline cycle
 tradebot validate && tradebot cycle            # paper, real Alpaca data + Claude (needs .env)
 tradebot run                                   # loop forever (paper); scripts/run_local.sh adds --log-file
-tradebot report | tradebot export data/trades.csv | tradebot reset-halt
+tradebot report | tradebot shadow | tradebot export data/trades.csv | tradebot reset-halt
 tradebot llm-check                             # one tiny call through the Claude subscription
 tradebot notify-test                           # Discord webhook test
 ```
@@ -102,7 +107,8 @@ Tests must never touch the network: the `settings` fixture disables RSS/Reddit/X
 SQLite at `data/journal.sqlite` (git-ignored). `trades` stores the user-requested fields: timestamp, asset,
 entry, exit, position size, agents agreed / disagreed, confidence, reason, expected return, actual return,
 market conditions, slippage, result — plus stops, fees, R-multiple, exit reason, attribution and lessons.
-Also: `decisions` (every candidate + rejection reason), `events`, `equity`, `llm_usage`, `state`.
+Also: `decisions` (every candidate + rejection reason), `events`, `equity`, `llm_usage`, `state`,
+`shadow` (every setup firing, settled forward; see the pipeline section).
 
 ## Conventions
 - Contracts between agents are pydantic models in `contracts.py`; add fields there, not ad-hoc dicts.

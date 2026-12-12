@@ -3,6 +3,7 @@
   Market Data -> manage open positions -> Kill-Switch -> (per asset with a validated active setup)
   Intelligence layer in parallel -> Orchestrator fusion -> Risk -> Portfolio -> guardrail re-check
   -> Execution -> Journal ; closed trades -> Post-Trade -> learning loop
+Alongside, the shadow book (settlement.py) records every setup firing and settles it forward; it only measures.
 """
 from __future__ import annotations
 
@@ -40,6 +41,7 @@ from .journal import Journal, start_of_utc_day
 from .learning import update_agent_weights
 from .llm import LLMClient
 from .notify import Notifier
+from .settlement import ShadowBook
 from .strategies import setup_context
 
 log = logging.getLogger(__name__)
@@ -81,6 +83,7 @@ class Pipeline:
         self.kill = KillSwitchAgent(ctx, broker)
         self.post_trade = PostTradeAgent(ctx)
         self.paper = PaperTradingAgent(ctx)
+        self.shadow = ShadowBook(journal, settings.costs.taker_fee_bps, settings.costs.sim_slippage_bps)
         self._history: dict[str, tuple[datetime, pd.DataFrame]] = {}
         self._last_snapshot: MarketSnapshot | None = None
         news_provider = provider if hasattr(provider, "news") else None
@@ -189,6 +192,13 @@ class Pipeline:
                                   self.journal.equity_at_or_after(y_start), llm_day, self.llm.spend_this_month(),
                                   self.s.llm.monthly_budget_usd, len(pstate.open_trades))
 
+    def _shadow(self, fn, *args, **kwargs) -> None:
+        """Shadow-book calls never break a trading cycle."""
+        try:
+            fn(*args, **kwargs)
+        except Exception:
+            log.exception("shadow book: %s failed", getattr(fn, "__name__", fn))
+
     # ------------------------------------------------------------ stages
     def manage_positions(self, snap: MarketSnapshot, report: CycleReport) -> None:
         now = utcnow()
@@ -229,6 +239,9 @@ class Pipeline:
         self.broker.on_market(snap)
         report.scanned = len(snap.assets)
         self.manage_positions(snap, report)
+        validated = self.backtester.validated_setups()
+        self._shadow(self.shadow.settle, snap.bars)
+        self._shadow(self.shadow.record_firings, snap, set(validated))
 
         pstate = self.portfolio_state()
         self.maybe_daily_summary(pstate)
@@ -248,7 +261,6 @@ class Pipeline:
         if not ks.allows_entries:
             return report
 
-        validated = self.backtester.validated_setups()
         held_assets = {t.asset for t in pstate.open_trades}
         candidates = []
         for asset, st in snap.assets.items():
@@ -273,8 +285,11 @@ class Pipeline:
                                       {"why": why, "signals": [s.model_dump(exclude={"data"}) for s in signals]})
             if cand:
                 candidates.append(cand)
+                self._shadow(self.shadow.mark, asset, cand.setup, st.ts, "candidate", cand.confidence)
             else:
                 report.skipped[asset] = why
+                for name in tradeable:
+                    self._shadow(self.shadow.mark, asset, name, st.ts, "pass")
         report.candidates = len(candidates)
 
         plans = []
@@ -282,6 +297,8 @@ class Pipeline:
             plan = self.risk.evaluate(c, snap.assets[c.asset], pstate, snap.correlations)
             self.journal.log_decision(c.asset, "risk", "APPROVE" if plan.approved else "REJECT",
                                       {"reasons": plan.reasons, "risk_pct": plan.risk_pct, "qty": plan.quantity})
+            self._shadow(self.shadow.mark, c.asset, c.setup, snap.assets[c.asset].ts,
+                         "approve" if plan.approved else "reject")
             if plan.approved:
                 plans.append(plan)
             else:
@@ -299,6 +316,7 @@ class Pipeline:
                 continue
             rec = self.execution.enter(plan, st, fresh.equity)
             if rec:
+                self._shadow(self.shadow.mark, rec.asset, plan.candidate.setup, st.ts, "traded")
                 report.opened.append(f"{rec.asset} {rec.position_size:.6f} @ {rec.entry:.4f}")
                 self.notify.trade_opened(rec)
         if self.s.mode == "paper":

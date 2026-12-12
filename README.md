@@ -21,6 +21,7 @@ tradebot llm-check && tradebot notify-test
 tradebot validate       # backtest gate on real Alpaca history
 bash scripts/run_local.sh   # paper trading loop with logs in data/tradebot.log
 tradebot report         # P&L, validated setups, promotion verdict, LLM spend
+tradebot shadow         # forward results of every setup firing (traded or not) + AI confidence calibration
 tradebot export data/trades.csv
 ```
 

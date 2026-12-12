@@ -101,3 +101,28 @@ def test_time_stop_closes_and_post_trade_runs(settings, monkeypatch):
         closed = p.journal.get_trade(t.trade_id)
         assert closed.status == "CLOSED" and closed.result in ("WIN", "LOSS", "BREAKEVEN")
         assert closed.post_trade.get("attribution") is not None
+
+
+def test_cycle_fills_the_shadow_book_with_pipeline_stages(settings, monkeypatch):
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+    p.run_cycle()
+    rows = p.journal.pending_shadow()
+    assert {r["asset"] for r in rows} == set(p._last_snapshot.assets)   # every firing, traded or not
+    traded = {r["asset"] for r in rows if r["stage"] == "traded"}
+    assert traded == {t.asset for t in p.journal.open_trades()}
+    assert all(r["confidence"] is not None for r in rows if r["stage"] in ("candidate", "approve", "traded"))
+
+
+def test_shadow_book_failure_never_breaks_a_cycle(settings, monkeypatch):
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+
+    def boom(*a, **k):
+        raise RuntimeError("shadow down")
+    monkeypatch.setattr(p.shadow, "settle", boom)
+    monkeypatch.setattr(p.shadow, "record_firings", boom)
+    monkeypatch.setattr(p.shadow, "mark", boom)
+    assert p.run_cycle().opened

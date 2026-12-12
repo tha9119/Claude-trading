@@ -46,6 +46,32 @@ class BTStats:
         return asdict(self)
 
 
+def simulate_trade(o, h, l, c, idx, i: int, atr_i: float, setup: Setup, fee: float, slip: float) -> BTTrade:
+    """One long trade for a signal on closed bar `i`: entry at bar i+1's open, then stop / take-profit /
+    time-stop under the conservative rules above. Shared by the backtester and forward shadow settlement,
+    so a shadow result is exactly what the backtest would have recorded. Needs bar i+1 to exist."""
+    n = len(o)
+    e_i = i + 1
+    entry = o[e_i] * (1 + slip)
+    stop = entry - setup.stop_atr_mult * atr_i
+    tp = entry + setup.reward_risk * (entry - stop)
+    exit_px, reason, j = None, "", e_i
+    for j in range(e_i, min(n, e_i + setup.max_hold_bars)):
+        if l[j] <= stop:
+            exit_px, reason = min(o[j], stop) * (1 - slip), "stop"
+            break
+        if h[j] >= tp:
+            exit_px, reason = tp, "take_profit"
+            break
+    if exit_px is None:
+        j = min(n - 1, e_i + setup.max_hold_bars - 1)
+        exit_px, reason = c[j] * (1 - slip), "time_stop"
+    ret = exit_px / entry - 1 - 2 * fee
+    risk_frac = (entry - stop) / entry
+    return BTTrade(setup.name, str(idx[e_i]), str(idx[j]), float(entry), float(exit_px), float(ret),
+                   float(ret / risk_frac) if risk_frac > 0 else 0.0, reason, j - e_i + 1)
+
+
 def run_setup(df: pd.DataFrame, setup: Setup, fee_bps: float, slippage_bps: float) -> list[BTTrade]:
     if len(df) < 80:
         return []
@@ -60,26 +86,9 @@ def run_setup(df: pd.DataFrame, setup: Setup, fee_bps: float, slippage_bps: floa
         if not sig[i] or not np.isfinite(a[i]) or a[i] <= 0:
             i += 1
             continue
-        e_i = i + 1
-        entry = o[e_i] * (1 + slip)
-        stop = entry - setup.stop_atr_mult * a[i]
-        tp = entry + setup.reward_risk * (entry - stop)
-        exit_px, reason, j = None, "", e_i
-        for j in range(e_i, min(n, e_i + setup.max_hold_bars)):
-            if l[j] <= stop:
-                exit_px, reason = min(o[j], stop) * (1 - slip), "stop"
-                break
-            if h[j] >= tp:
-                exit_px, reason = tp, "take_profit"
-                break
-        if exit_px is None:
-            j = min(n - 1, e_i + setup.max_hold_bars - 1)
-            exit_px, reason = c[j] * (1 - slip), "time_stop"
-        ret = exit_px / entry - 1 - 2 * fee
-        risk_frac = (entry - stop) / entry
-        trades.append(BTTrade(setup.name, str(idx[e_i]), str(idx[j]), float(entry), float(exit_px), float(ret),
-                              float(ret / risk_frac) if risk_frac > 0 else 0.0, reason, j - e_i + 1))
-        i = j + 1   # one position per setup at a time
+        t = simulate_trade(o, h, l, c, idx, i, float(a[i]), setup, fee, slip)
+        trades.append(t)
+        i = i + t.bars_held + 1   # one position per setup at a time (resume after the exit bar)
     return trades
 
 

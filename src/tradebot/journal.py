@@ -9,6 +9,8 @@ Tables
 - equity     equity snapshots (drawdown / daily-loss source of truth)
 - llm_usage  token usage and cost per call (budget enforcement)
 - state      small key/value store (halt state, validated setups, agent weights)
+- shadow     every setup firing, traded or not, settled forward with the backtest's fill rules
+             (settlement.py); measurement only, never read by sizing or guardrails
 """
 from __future__ import annotations
 
@@ -74,6 +76,23 @@ CREATE TABLE IF NOT EXISTS equity (ts TEXT, equity REAL, cash REAL, heat_pct REA
 CREATE TABLE IF NOT EXISTS llm_usage (ts TEXT, role TEXT, model TEXT, input_tokens INTEGER, output_tokens INTEGER,
   cache_read INTEGER, cache_write INTEGER, cost_usd REAL);
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS shadow (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  signal_ts TEXT NOT NULL,
+  asset TEXT NOT NULL,
+  setup TEXT NOT NULL,
+  validated INTEGER NOT NULL,
+  atr REAL NOT NULL,
+  recorded_at TEXT NOT NULL,
+  stage TEXT NOT NULL DEFAULT 'fired',
+  stage_rank INTEGER NOT NULL DEFAULT 0,
+  confidence REAL,
+  status TEXT NOT NULL DEFAULT 'PENDING',
+  entry_ts TEXT, exit_ts TEXT, entry REAL, exit REAL, exit_reason TEXT,
+  ret_bps REAL, r_multiple REAL, bars_held INTEGER, bench_bps REAL, alpha_bps REAL, settled_at TEXT,
+  UNIQUE (asset, setup, signal_ts)
+);
+CREATE INDEX IF NOT EXISTS shadow_status ON shadow(status, signal_ts);
 """
 
 
@@ -226,6 +245,40 @@ class Journal:
 
     def llm_spend_today(self) -> float:
         return self.llm_spend_since(start_of_utc_day())
+
+    # ------------------------------------------------------------ shadow book (settlement.py)
+    def add_shadow(self, signal_ts: str, asset: str, setup: str, validated: int, atr: float) -> int:
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO shadow (signal_ts, asset, setup, validated, atr, recorded_at) "
+                "VALUES (?,?,?,?,?,?)", (signal_ts, asset, setup, validated, atr, utcnow().isoformat()))
+            self.db.commit()
+            return cur.rowcount
+
+    def advance_shadow(self, asset: str, setup: str, signal_ts: str, rank: int, stage: str,
+                       confidence: Optional[float]) -> None:
+        self._write("UPDATE shadow SET stage = ?, stage_rank = ?, confidence = COALESCE(?, confidence) "
+                    "WHERE asset = ? AND setup = ? AND signal_ts = ? AND stage_rank <= ?",
+                    (stage, rank, confidence, asset, setup, signal_ts, rank))
+
+    def pending_shadow(self) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM shadow WHERE status = 'PENDING' ORDER BY signal_ts, id")
+
+    def finish_shadow(self, row_id: int, status: str, **fields: Any) -> None:
+        fields |= {"status": status, "settled_at": utcnow().isoformat()}
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self._write(f"UPDATE shadow SET {sets} WHERE id = ?", [*fields.values(), row_id])
+
+    def last_shadow_exit(self, asset: str, setup: str) -> Optional[str]:
+        r = self._one("SELECT MAX(exit_ts) FROM shadow WHERE asset = ? AND setup = ? AND status = 'SETTLED'",
+                      (asset, setup))
+        return r[0] if r else None
+
+    def settled_shadow(self) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM shadow WHERE status = 'SETTLED' ORDER BY signal_ts")
+
+    def shadow_counts(self) -> dict[str, int]:
+        return {r[0]: int(r[1]) for r in self._all("SELECT status, COUNT(*) FROM shadow GROUP BY status")}
 
     # ------------------------------------------------------------ state
     def set_state(self, key: str, value: Any) -> None:
