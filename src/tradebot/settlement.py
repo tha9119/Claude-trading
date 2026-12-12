@@ -12,7 +12,7 @@ Orchestrator's confidence (P(take-profit before stop)) from the first day of pap
 
 Measurement only: nothing here feeds sizing, guardrails, the Backtest gate or the promotion verdict.
 No LLM calls and no extra API calls; settlement reads the bars the snapshot already fetched
-(`bars_lookback`, ~25h of 5m bars). A firing whose window scrolled out of them before the bot saw it settle
+(`bars_lookback`, ~5 days of 5m bars). A firing whose window scrolled out of them before the bot saw it settle
 (machine asleep, data outage) is marked EXPIRED instead of guessed.
 """
 from __future__ import annotations
@@ -27,6 +27,7 @@ import pandas as pd
 
 from .backtest import simulate_trade
 from .contracts import MarketSnapshot
+from .data.providers import closed_bars
 from .indicators import atr
 from .journal import Journal
 from .strategies import SETUPS
@@ -46,12 +47,6 @@ def _ts(x) -> pd.Timestamp:
 
 def _utc_index(index: pd.Index) -> pd.DatetimeIndex:
     return index.tz_convert("UTC") if index.tz is not None else index.tz_localize("UTC")
-
-
-def closed_bars(df: pd.DataFrame, tf_minutes: int, now: datetime) -> pd.DataFrame:
-    """Only bars that have closed by `now` (a bar is stamped with its open time); a forming bar is dropped."""
-    idx = _utc_index(df.index)
-    return df[idx + pd.Timedelta(minutes=tf_minutes) <= _ts(now)]
 
 
 class ShadowBook:

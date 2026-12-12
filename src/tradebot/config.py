@@ -136,7 +136,7 @@ class Settings(BaseModel):
     universe: list[str] = ["BTC/USD", "ETH/USD"]
     cycle_interval_seconds: int = 300
     bar_timeframe_minutes: int = 5
-    bars_lookback: int = 300
+    bars_lookback: int = 1500
     max_hold_minutes: int = 240
     risk: RiskConfig = RiskConfig()
     calibration: CalibrationConfig = CalibrationConfig()

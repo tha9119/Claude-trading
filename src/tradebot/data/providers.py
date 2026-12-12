@@ -12,6 +12,18 @@ import pandas as pd
 from ..contracts import NewsItem, OrderBookTop
 
 
+def closed_bars(df: pd.DataFrame, timeframe_minutes: int, now: datetime) -> pd.DataFrame:
+    """Only bars that have closed by `now`. Bars are stamped with their open time, so a bar is closed once
+    open + timeframe <= now. Alpaca returns the bar still forming; the setups and the backtest assume closed
+    bars only, so live signals must not read it."""
+    if df.empty:
+        return df
+    idx = df.index if df.index.tz is not None else df.index.tz_localize("UTC")
+    now = pd.Timestamp(now)
+    now = now.tz_localize("UTC") if now.tzinfo is None else now
+    return df[idx + pd.Timedelta(minutes=timeframe_minutes) <= now]
+
+
 class MarketDataProvider(ABC):
     @abstractmethod
     def bars(self, asset: str, timeframe_minutes: int, limit: int | None = None,

@@ -21,7 +21,8 @@ universe:                    # Alpaca crypto pairs (spot, long-only, no margin)
 
 cycle_interval_seconds: 300  # one full pipeline pass every 5 minutes
 bar_timeframe_minutes: 5
-bars_lookback: 300           # bars fetched per asset per cycle (~25h of 5m bars)
+bars_lookback: 1500          # bars fetched per asset per cycle (~5 days of 5m bars); the 288-bar EMA in
+                             # ema_cross_trend needs ~1500 to match the backtest's long history
 max_hold_minutes: 240        # time-stop: no position is held longer than 4h
 
 risk:                        # HARD guardrails, enforced in code (guardrails.py). LLMs cannot exceed these.

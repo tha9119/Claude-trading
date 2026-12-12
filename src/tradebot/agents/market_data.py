@@ -13,7 +13,7 @@ import pandas as pd
 from pydantic import BaseModel
 
 from ..contracts import AssetState, MarketSnapshot, utcnow
-from ..data.providers import MarketDataProvider
+from ..data.providers import MarketDataProvider, closed_bars
 from ..indicators import classify_regime, feature_row
 from ..strategies import active_setups
 from .base import Agent
@@ -49,7 +49,8 @@ class MarketDataAgent(Agent):
         news = {}
         for asset in s.universe:
             try:
-                df = self.provider.bars(asset, s.bar_timeframe_minutes, limit=s.bars_lookback)
+                df = closed_bars(self.provider.bars(asset, s.bar_timeframe_minutes, limit=s.bars_lookback),
+                                 s.bar_timeframe_minutes, now)
                 ob = self.provider.orderbook(asset)
             except Exception as e:
                 log.error("market data failed for %s: %s", asset, e)
