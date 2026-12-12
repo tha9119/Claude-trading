@@ -94,16 +94,66 @@ class ExecutionAgent(Agent):
         return rec
 
     def exit(self, trade: TradeRecord, reason: str, reference_price: float) -> TradeRecord:
+        """Close a position at market. Returns the trade CLOSED only after a real fill (or once the broker
+        confirms nothing is held). If the order fails or does not fill, the units are still held: a fresh
+        protective stop is placed and the trade stays OPEN, so a position is never left without a stop."""
+        a = trade.asset
         if trade.stop_order_id:
-            self.broker.cancel(trade.stop_order_id)
-        held = self.broker.positions().get(trade.asset, 0.0)
+            stop = self._status(trade.stop_order_id)
+            if stop and stop.status == "filled" and stop.filled_qty > 0:
+                return self.journal.close_trade(trade.trade_id, stop.avg_price, "stop", stop.fee_usd, trade.stop_price)
+            try:
+                self.broker.cancel(trade.stop_order_id)
+            except Exception as e:      # stop may still be live: leave everything as it is and retry next cycle
+                self.journal.log_event("api_error", f"exit {a}: stop cancel failed: {e}", "ERROR")
+                return trade
+            stop = self._status(trade.stop_order_id)    # it may have filled just before the cancel
+            if stop and stop.status == "filled" and stop.filled_qty > 0:
+                return self.journal.close_trade(trade.trade_id, stop.avg_price, "stop", stop.fee_usd, trade.stop_price)
+        held = self.broker.positions().get(a, 0.0)
         qty = min(trade.position_size, held)
         side = "sell" if trade.side == "long" else "buy"
         if qty <= 0:
-            self.journal.log_event("reconcile", f"{trade.asset} position missing at exit", "WARN")
-            return self.journal.close_trade(trade.trade_id, reference_price, f"{reason}|position_missing", 0.0, reference_price)
-        self.journal.log_event("order", f"exit {trade.asset} {side} {qty:.6f} ({reason})")
-        res = self.broker.submit(OrderRequest(asset=trade.asset, side=side, qty=qty, type="market", tif="gtc",
-                                              client_order_id=f"{trade.trade_id}-out"))
-        px = res.avg_price if res.filled_qty > 0 else reference_price
-        return self.journal.close_trade(trade.trade_id, px, reason, res.fee_usd, reference_price)
+            self.journal.log_event("reconcile", f"{a} position missing at exit", "WARN")
+            return self.journal.close_trade(trade.trade_id, reference_price, f"{reason}|position_missing", 0.0,
+                                            reference_price)
+        self.journal.log_event("order", f"exit {a} {side} {qty:.6f} ({reason})")
+        res = None
+        try:
+            res = self.broker.submit(OrderRequest(asset=a, side=side, qty=qty, type="market", tif="gtc",
+                                                  client_order_id=f"{trade.trade_id}-out-{uuid.uuid4().hex[:6]}"))
+        except Exception as e:
+            self.journal.log_event("api_error", f"exit submit {a}: {e}", "ERROR")
+        filled = res.filled_qty if res else 0.0
+        if res and filled >= qty * (1 - 1e-9):
+            return self.journal.close_trade(trade.trade_id, res.avg_price, reason, res.fee_usd, reference_price)
+        try:
+            left = min(trade.position_size, self.broker.positions().get(a, 0.0))
+        except Exception:
+            left = qty - filled
+        if left <= 1e-12 and res and filled > 0:      # the rest was gone already: everything held was sold
+            return self.journal.close_trade(trade.trade_id, res.avg_price, reason, res.fee_usd, reference_price)
+        self.journal.log_event("order", f"exit {a} not filled ({res.status if res else 'error'}, filled "
+                               f"{filled:.6f} of {qty:.6f}); re-protecting {left:.6f}", "ERROR",
+                               {"filled_qty": filled, "avg_price": res.avg_price if res else None})
+        stop_id = ""
+        try:
+            sr = self.broker.submit(OrderRequest(
+                asset=a, side=side, qty=left, type="stop_limit", stop_price=trade.stop_price,
+                limit_price=trade.stop_price * (0.995 if side == "sell" else 1.005), tif="gtc",
+                client_order_id=f"{trade.trade_id}-stop-{uuid.uuid4().hex[:6]}"))
+            stop_id = sr.order_id if sr.status not in ("rejected", "canceled") else ""
+        except Exception as e:
+            self.journal.log_event("api_error", f"re-protect stop {a}: {e}", "ERROR")
+        if not stop_id:
+            self.journal.log_event("api_error", f"{a} held WITHOUT a protective stop; exit retried next cycle",
+                                   "ERROR")
+        self.journal.update_trade(trade.trade_id, stop_order_id=stop_id)
+        return self.journal.get_trade(trade.trade_id)
+
+    def _status(self, order_id: str):
+        try:
+            return self.broker.order_status(order_id)
+        except Exception as e:
+            self.journal.log_event("api_error", f"order status {order_id}: {e}", "WARN")
+            return None

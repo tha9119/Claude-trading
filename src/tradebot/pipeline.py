@@ -111,17 +111,24 @@ class Pipeline:
         day_start = self.journal.equity_at_or_after(start_of_utc_day()) or equity
         return PortfolioState(equity=equity, cash=cash, open_trades=open_trades, day_start_equity=day_start)
 
+    @staticmethod
+    def _quote(snap: MarketSnapshot | None, asset: str):
+        """The asset's state if its quote can be used as a price: present, clean data, positive bid."""
+        st = snap.assets.get(asset) if snap else None
+        return st if st is not None and st.data_ok and st.bid > 0 else None
+
     def _mark(self, trade) -> float:
-        """Current value of one unit. Without a quote this cycle, the last bid seen in the past
-        LAST_BID_MAX_AGE, else the stop price: an open loss must never be hidden from the drawdown and
-        daily-loss checks by valuing the position at its entry."""
-        st = self._last_snapshot.assets.get(trade.asset) if self._last_snapshot else None
+        """Current value of one unit. Without a usable quote this cycle, the last good bid seen in the past
+        LAST_BID_MAX_AGE, else the lower of the stop price and any older bid: an open loss must never be hidden
+        from the drawdown and daily-loss checks by valuing the position at its entry, and a gap through the
+        stop-limit can leave it below the stop."""
+        st = self._quote(self._last_snapshot, trade.asset)
         if st:
             return st.bid
         seen = self._last_bid.get(trade.asset)
         if seen and utcnow() - seen[0] <= LAST_BID_MAX_AGE:
             return seen[1]
-        return trade.stop_price
+        return min(trade.stop_price, seen[1]) if seen else trade.stop_price
 
     def history(self, asset: str) -> pd.DataFrame:
         """~14 days of bars for the Quant agent, refreshed hourly."""
@@ -177,6 +184,11 @@ class Pipeline:
 
     def _close(self, trade, reason: str, ref_price: float, report: CycleReport) -> None:
         closed = self.execution.exit(trade, reason, ref_price)
+        if closed.status != "CLOSED":       # exit failed; the trade stays open with a fresh stop where possible
+            report.skipped[trade.asset] = f"exit failed ({reason}); retry next cycle"
+            self.notify.send("⚠️ Exit failed", f"{trade.asset}: {reason} exit did not fill; retrying next cycle. "
+                             f"Protective stop: {'placed' if closed.stop_order_id else 'NOT PLACED'}.")
+            return
         self._after_close(closed, report)
 
     def _after_close(self, closed, report: CycleReport) -> None:
@@ -215,35 +227,49 @@ class Pipeline:
     def manage_positions(self, snap: MarketSnapshot, report: CycleReport) -> None:
         now = utcnow()
         for t in self.journal.open_trades():
-            if t.stop_order_id:
-                try:
-                    st = self.broker.order_status(t.stop_order_id)
-                except Exception as e:
-                    self.journal.log_event("api_error", f"stop status {t.asset}: {e}", "WARN")
-                    continue
-                if st.status == "filled":
-                    closed = self.journal.close_trade(t.trade_id, st.avg_price, "stop", st.fee_usd, t.stop_price)
-                    self._after_close(closed, report)
-                    continue
-            a = snap.assets.get(t.asset)
-            held = (now - t.timestamp).total_seconds() / 60
-            if a is None:
-                # No market data for this asset this cycle. The time-stop still applies: the exit is a market
-                # order sized from broker holdings and needs no bar; the price is only the journal reference.
-                if held >= self.s.max_hold_minutes:
-                    self.journal.log_event("time_stop", f"{t.asset} time-stop without market data", "WARN")
-                    self._close(t, "time_stop", self._mark(t), report)
-                continue
-            if t.side == "long" and a.bid >= t.take_profit_price:
-                self._close(t, "take_profit", a.bid, report)
-            elif held >= self.s.max_hold_minutes:
-                self._close(t, "time_stop", a.bid if t.side == "long" else a.ask, report)
+            try:        # one failed exit must not block the others or the Kill-Switch that runs after this
+                self._manage_one(t, snap, now, report)
+            except Exception as e:
+                log.exception("managing %s failed", t.trade_id)
+                self.journal.log_event("api_error", f"manage {t.asset}: {e}", "ERROR")
+
+    def _manage_one(self, t, snap: MarketSnapshot, now: datetime, report: CycleReport) -> None:
+        if t.stop_order_id:
+            try:
+                st = self.broker.order_status(t.stop_order_id)
+            except Exception as e:
+                self.journal.log_event("api_error", f"stop status {t.asset}: {e}", "WARN")
+                return
+            if st.status == "filled":
+                closed = self.journal.close_trade(t.trade_id, st.avg_price, "stop", st.fee_usd, t.stop_price)
+                self._after_close(closed, report)
+                return
+        a = self._quote(snap, t.asset)
+        held = (now - t.timestamp).total_seconds() / 60
+        if a is None:
+            # No usable quote this cycle. The time-stop still applies (and a trade left without a stop by a
+            # failed exit is retried): the exit is a market order sized from broker holdings and needs no bar;
+            # the price is only the journal reference.
+            if held >= self.s.max_hold_minutes or not t.stop_order_id:
+                self.journal.log_event("time_stop", f"{t.asset} exit without a usable quote", "WARN")
+                self._close(t, "time_stop" if held >= self.s.max_hold_minutes else "unprotected", self._mark(t),
+                            report)
+            return
+        if t.side == "long" and a.bid >= t.take_profit_price:
+            self._close(t, "take_profit", a.bid, report)
+        elif held >= self.s.max_hold_minutes:
+            self._close(t, "time_stop", a.bid if t.side == "long" else a.ask, report)
+        elif not t.stop_order_id:
+            self._close(t, "unprotected", a.bid, report)
 
     def flatten_all(self, snap: MarketSnapshot, reason: str, report: CycleReport) -> None:
         for t in self.journal.open_trades():
-            a = snap.assets.get(t.asset)
-            ref = a.bid if a else self._mark(t)
-            self._close(t, f"kill_switch:{reason}", ref, report)
+            try:
+                a = self._quote(snap, t.asset)
+                self._close(t, f"kill_switch:{reason}", a.bid if a else self._mark(t), report)
+            except Exception as e:
+                log.exception("flatten %s failed", t.trade_id)
+                self.journal.log_event("api_error", f"flatten {t.asset}: {e}", "ERROR")
 
     def run_cycle(self) -> CycleReport:
         report = CycleReport(ts=utcnow())
@@ -253,8 +279,10 @@ class Pipeline:
 
         snap = self.market.snapshot()
         self._last_snapshot = snap
-        for asset, st in snap.assets.items():
-            self._last_bid[asset] = (snap.ts, st.bid)
+        for asset in snap.assets:
+            st = self._quote(snap, asset)
+            if st:
+                self._last_bid[asset] = (snap.ts, st.bid)
         self.broker.on_market(snap)
         report.scanned = len(snap.assets)
         self.manage_positions(snap, report)

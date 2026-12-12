@@ -170,4 +170,76 @@ def test_unquoted_position_is_never_valued_at_entry(settings, monkeypatch):
     p._last_snapshot.assets.pop(t.asset)
     assert p._mark(t) == t.entry * 0.97
     p._last_bid[t.asset] = (pl.utcnow() - pl.LAST_BID_MAX_AGE - timedelta(minutes=1), t.entry * 0.97)
-    assert p._mark(t) == t.stop_price < t.entry                   # stale quote: assume the worst
+    assert p._mark(t) == min(t.stop_price, t.entry * 0.97) < t.entry      # stale quote: assume the worst
+    p._last_bid.pop(t.asset)
+    assert p._mark(t) == t.stop_price
+
+
+def test_zero_bid_is_not_a_price(settings, monkeypatch):
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+    p.run_cycle()
+    t = p.journal.open_trades()[0]
+    st = p._last_snapshot.assets[t.asset]
+    p._last_snapshot.assets[t.asset] = st.model_copy(update={"bid": 0.0, "data_ok": False})
+    assert p._mark(t) > 0                       # last good bid, not 0: no false drawdown HALT from a bad tick
+
+
+class _FailingExitBroker:
+    """Wraps the simulated broker; market sells fail (raise or come back unfilled)."""
+
+    def __init__(self, inner, mode):
+        self.inner, self.mode = inner, mode
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def submit(self, req):
+        from tradebot.contracts import OrderResult
+        if req.type == "market" and req.side == "sell":
+            if self.mode == "raise":
+                raise ConnectionError("broker down")
+            return OrderResult(order_id="x", status="rejected")
+        return self.inner.submit(req)
+
+
+def _exit_fails(settings, monkeypatch, mode):
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+    p.run_cycle()
+    t = p.journal.open_trades()[0]
+    settings.max_hold_minutes = 0
+    p.execution.broker = _FailingExitBroker(p.broker, mode)
+    r = p.run_cycle()                            # must not crash: the Kill-Switch still runs after this
+    after = p.journal.get_trade(t.trade_id)
+    assert after.status == "OPEN"
+    assert after.stop_order_id and after.stop_order_id != t.stop_order_id
+    assert p.broker.order_status(after.stop_order_id).status == "new"     # a live protective stop
+    assert p.broker.positions()[t.asset] > 0
+    assert r.kill_switch                         # the cycle reached the Kill-Switch
+    return p, t
+
+
+def test_exit_that_raises_keeps_the_trade_open_and_protected(settings, monkeypatch):
+    _exit_fails(settings, monkeypatch, "raise")
+
+
+def test_exit_that_does_not_fill_keeps_the_trade_open_and_protected(settings, monkeypatch):
+    p, t = _exit_fails(settings, monkeypatch, "reject")
+    p.execution.broker = p.broker                # broker recovers: next cycle closes it for real
+    p.run_cycle()
+    assert p.journal.get_trade(t.trade_id).status == "CLOSED"
+
+
+def test_stop_filled_before_exit_is_journaled_as_the_stop(settings, monkeypatch):
+    fire_setups(monkeypatch, settings)
+    p = build(settings)
+    force_validate(p)
+    p.run_cycle()
+    t = p.journal.open_trades()[0]
+    req = p.broker.resting.pop(t.stop_order_id)
+    p.broker._fill(t.stop_order_id, req, t.stop_price)           # stop fills between checks
+    closed = p.execution.exit(t, "time_stop", t.entry)
+    assert closed.status == "CLOSED" and closed.exit_reason == "stop" and closed.exit == t.stop_price
