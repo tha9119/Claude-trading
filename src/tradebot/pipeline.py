@@ -241,7 +241,7 @@ class Pipeline:
         report.scanned = len(snap.assets)
         self.manage_positions(snap, report)
         validated = self.backtester.validated_setups()
-        self._shadow(self.shadow.settle, snap.bars)
+        self._shadow(self.shadow.settle, snap.bars, snap.ts)
         self._shadow(self.shadow.record_firings, snap, set(validated))
 
         pstate = self.portfolio_state()

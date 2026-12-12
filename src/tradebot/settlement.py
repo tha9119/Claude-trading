@@ -61,19 +61,23 @@ class ShadowBook:
         self.fee, self.slip = fee_bps / 1e4, slippage_bps / 1e4
         self.benchmark = benchmark
         self.tf = tf_minutes
+        # Marks the live pipeline made on a forming bar, applied once that exact bar closes and is recorded.
+        self._pending: dict[tuple[str, str, str], tuple[str, Optional[float]]] = {}
 
     # ------------------------------------------------------------ record
     def record_firings(self, snap: MarketSnapshot, validated: set[str]) -> int:
         """Every firing on the last RECORD_LOOKBACK_BARS closed bars, one row per (asset, setup, bar).
         Rules run on closed bars only, as in the backtest, so a firing seen on a forming bar that is gone by
-        the close is not recorded. Re-seeing a bar is a no-op. Assets with bad data are skipped."""
+        the close is not recorded. Re-seeing a bar is a no-op. Firings while the asset's data failed the
+        Market Data checks are kept but flagged (data_ok=0) and left out of the stats, so tail events stay
+        visible instead of silently vanishing."""
         added = 0
         for asset, st in snap.assets.items():
             df = snap.bars.get(asset)
-            if df is None or df.empty or not st.data_ok:
+            if df is None or df.empty:
                 continue
             df = closed_bars(df, self.tf, snap.ts)
-            if len(df) < 60:
+            if len(df) < 60 + RECORD_LOOKBACK_BARS:    # the backtest's first signal bar is 60
                 continue
             a = atr(df)
             for name, setup in SETUPS.items():
@@ -82,20 +86,40 @@ class ShadowBook:
                     ai = float(a.loc[ts])
                     if math.isfinite(ai) and ai > 0:
                         added += self.journal.add_shadow(_ts(ts).isoformat(), asset, name,
-                                                         int(name in validated), ai)
+                                                         int(name in validated), ai, int(st.data_ok))
+        self._apply_pending(snap.ts)
         return added
 
     def mark(self, asset: str, setup: str, signal_ts: datetime, stage: str,
              confidence: Optional[float] = None) -> None:
-        """Tag the newest recorded firing of `setup` at or one bar before `signal_ts` (the live pipeline may
-        have read a forming bar, which the shadow book records as the closed bar before it)."""
-        ts = _ts(signal_ts)
-        self.journal.advance_shadow(asset, setup, ts.isoformat(),
-                                    (ts - pd.Timedelta(minutes=self.tf)).isoformat(),
-                                    STAGES.index(stage), stage, confidence)
+        """Tag the firing on exactly the bar the live pipeline decided on. If that bar is still forming, the
+        mark waits until it closes: tagging the bar before it would give its shadow trade (entering at the
+        forming bar's open) a confidence formed after that entry, a lookahead in the calibration numbers.
+        If the forming bar's signal is gone by the close, the mark is dropped."""
+        key = (asset, setup, _ts(signal_ts).isoformat())
+        rank = STAGES.index(stage)
+        if self.journal.advance_shadow(asset, setup, key[2], rank, stage, confidence):
+            return
+        prev = self._pending.get(key)
+        if prev is None or STAGES.index(prev[0]) <= rank:
+            self._pending[key] = (stage, confidence if confidence is not None else (prev[1] if prev else None))
+        elif confidence is not None and prev[1] is None:
+            self._pending[key] = (prev[0], confidence)
+
+    def _apply_pending(self, now: datetime) -> None:
+        for key in list(self._pending):
+            asset, setup, ts = key
+            if _ts(ts) + pd.Timedelta(minutes=self.tf) > _ts(now):     # bar not closed yet
+                continue
+            stage, conf = self._pending.pop(key)
+            self.journal.advance_shadow(asset, setup, ts, STAGES.index(stage), stage, conf)
 
     # ------------------------------------------------------------ settle
-    def settle(self, bars: dict[str, pd.DataFrame]) -> dict[str, int]:
+    def settle(self, bars: dict[str, pd.DataFrame], now: Optional[datetime] = None) -> dict[str, int]:
+        """Settle every firing whose hold window has closed. With `now`, forming bars are dropped first, so a
+        trade's last bar and the benchmark's close are final, as in the backtest."""
+        if now is not None:
+            bars = {a: closed_bars(df, self.tf, now) for a, df in bars.items() if df is not None and not df.empty}
         counts = {"SETTLED": 0, "OVERLAP": 0, "EXPIRED": 0}
         last_exit: dict[tuple[str, str], str] = {}
         waiting: set[tuple[str, str]] = set()
@@ -225,6 +249,9 @@ def report_lines(journal: Journal, sim_slippage_bps: float = 5.0) -> list[str]:
              "alpha: vs holding BTC over the same window, gross (no costs), so it is conservative; "
              "BTC/USD rows are measured against themselves",
              f"t: per distinct signal bar; {len(SETUPS)} setups are compared, so one t above 2 can be chance"]
+    bad = journal.bad_data_shadow_count()
+    if bad:
+        lines.append(f"left out: {bad} firings while the asset's data failed the Market Data checks")
     for s in forward_stats(journal, sim_slippage_bps):
         flag = "" if s.bars >= MIN_SAMPLE else f"  (bars<{MIN_SAMPLE}: noise)"
         alpha = "n/a" if s.alpha_bps is None else f"{s.alpha_bps:+.1f}"

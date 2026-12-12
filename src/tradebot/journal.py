@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS shadow (
   setup TEXT NOT NULL,
   validated INTEGER NOT NULL,
   atr REAL NOT NULL,
+  data_ok INTEGER NOT NULL DEFAULT 1,
   recorded_at TEXT NOT NULL,
   stage TEXT NOT NULL DEFAULT 'fired',
   stage_rank INTEGER NOT NULL DEFAULT 0,
@@ -247,20 +248,27 @@ class Journal:
         return self.llm_spend_since(start_of_utc_day())
 
     # ------------------------------------------------------------ shadow book (settlement.py)
-    def add_shadow(self, signal_ts: str, asset: str, setup: str, validated: int, atr: float) -> int:
+    def add_shadow(self, signal_ts: str, asset: str, setup: str, validated: int, atr: float,
+                   data_ok: int = 1) -> int:
         with self._lock:
             cur = self.db.execute(
-                "INSERT OR IGNORE INTO shadow (signal_ts, asset, setup, validated, atr, recorded_at) "
-                "VALUES (?,?,?,?,?,?)", (signal_ts, asset, setup, validated, atr, utcnow().isoformat()))
+                "INSERT OR IGNORE INTO shadow (signal_ts, asset, setup, validated, atr, data_ok, recorded_at) "
+                "VALUES (?,?,?,?,?,?,?)", (signal_ts, asset, setup, validated, atr, data_ok, utcnow().isoformat()))
             self.db.commit()
             return cur.rowcount
 
-    def advance_shadow(self, asset: str, setup: str, latest_ts: str, earliest_ts: str, rank: int, stage: str,
-                       confidence: Optional[float]) -> None:
-        self._write("UPDATE shadow SET stage = ?, stage_rank = ?, confidence = COALESCE(?, confidence) "
-                    "WHERE id = (SELECT id FROM shadow WHERE asset = ? AND setup = ? AND signal_ts <= ? "
-                    "AND signal_ts >= ? ORDER BY signal_ts DESC LIMIT 1) AND stage_rank <= ?",
-                    (stage, rank, confidence, asset, setup, latest_ts, earliest_ts, rank))
+    def advance_shadow(self, asset: str, setup: str, signal_ts: str, rank: int, stage: str,
+                       confidence: Optional[float]) -> int:
+        """Moves the firing's stage forward; returns 0 if no such firing is recorded (yet)."""
+        with self._lock:
+            if self.db.execute("SELECT 1 FROM shadow WHERE asset = ? AND setup = ? AND signal_ts = ?",
+                               (asset, setup, signal_ts)).fetchone() is None:
+                return 0
+            self.db.execute("UPDATE shadow SET stage = ?, stage_rank = ?, confidence = COALESCE(?, confidence) "
+                            "WHERE asset = ? AND setup = ? AND signal_ts = ? AND stage_rank <= ?",
+                            (stage, rank, confidence, asset, setup, signal_ts, rank))
+            self.db.commit()
+            return 1
 
     def pending_shadow(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM shadow WHERE status = 'PENDING' ORDER BY signal_ts, id")
@@ -275,12 +283,16 @@ class Journal:
                       "AND status IN ('SETTLED', 'EXPIRED')", (asset, setup))
         return r[0] if r else None
 
-    def settled_shadow(self) -> list[sqlite3.Row]:
-        return self._all("SELECT * FROM shadow WHERE status = 'SETTLED' ORDER BY signal_ts")
+    def settled_shadow(self, include_bad_data: bool = False) -> list[sqlite3.Row]:
+        q = "SELECT * FROM shadow WHERE status = 'SETTLED'" + ("" if include_bad_data else " AND data_ok = 1")
+        return self._all(q + " ORDER BY signal_ts")
 
     def expired_shadow_counts(self) -> dict[str, int]:
         return {r[0]: int(r[1]) for r in self._all("SELECT setup, COUNT(*) FROM shadow WHERE status = 'EXPIRED' "
                                                      "GROUP BY setup")}
+
+    def bad_data_shadow_count(self) -> int:
+        return int(self._one("SELECT COUNT(*) FROM shadow WHERE data_ok = 0")[0])
 
     def shadow_counts(self) -> dict[str, int]:
         return {r[0]: int(r[1]) for r in self._all("SELECT status, COUNT(*) FROM shadow GROUP BY status")}

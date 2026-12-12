@@ -117,25 +117,60 @@ def test_a_skipped_cycle_loses_no_firing():
     assert _expected_firings(df) <= got
 
 
-def test_bad_data_assets_are_skipped():
+def test_bad_data_firings_are_flagged_and_left_out_of_the_stats():
     df = _bars(n=2000)
     j = Journal(":memory:")
     ShadowBook(j, FEE, SLIP).record_firings(_snap(df, df.index[-1] + pd.Timedelta(minutes=5), False), set())
-    assert j.pending_shadow() == []
+    rows = j.pending_shadow()
+    assert rows and all(r["data_ok"] == 0 for r in rows)
+    j.db.execute("UPDATE shadow SET status = 'SETTLED', ret_bps = 10, exit_reason = 'time_stop'")
+    assert j.settled_shadow() == [] and len(j.settled_shadow(include_bad_data=True)) == len(rows)
+    assert any("left out" in line for line in report_lines(j))
 
 
-def test_mark_finds_the_closed_bar_and_stage_only_moves_forward():
+def test_mark_on_a_closed_bar_tags_exactly_that_bar_and_stage_only_moves_forward():
     j = Journal(":memory:")
     book = ShadowBook(j, FEE, SLIP)
     t0 = pd.Timestamp("2026-12-01 10:00", tz="UTC")
     j.add_shadow(t0.isoformat(), "ETH/USD", "vwap_reclaim", 1, 1.0)
-    forming = (t0 + pd.Timedelta(minutes=5)).to_pydatetime()   # live pipeline read the next, forming bar
-    book.mark("ETH/USD", "vwap_reclaim", forming, "candidate", 0.62)
-    book.mark("ETH/USD", "vwap_reclaim", forming, "traded")
-    book.mark("ETH/USD", "vwap_reclaim", forming, "pass")       # a later, lower stage never overwrites
-    book.mark("ETH/USD", "vwap_reclaim", (t0 + pd.Timedelta(minutes=15)).to_pydatetime(), "reject")  # too late
+    book.mark("ETH/USD", "vwap_reclaim", t0.to_pydatetime(), "candidate", 0.62)
+    book.mark("ETH/USD", "vwap_reclaim", t0.to_pydatetime(), "traded")
+    book.mark("ETH/USD", "vwap_reclaim", t0.to_pydatetime(), "pass")     # a later, lower stage never overwrites
     r = j.pending_shadow()[0]
     assert r["stage"] == "traded" and r["confidence"] == 0.62
+
+
+def test_mark_on_a_forming_bar_never_tags_an_earlier_firing():
+    """No lookahead: a decision made during bar T must not be attached to the firing at T-1, whose shadow trade
+    entered at T's open, before the decision."""
+    df = _bars(n=2000)
+    j = Journal(":memory:")
+    book = ShadowBook(j, FEE, SLIP)
+    closed_now = df.index[-2] + pd.Timedelta(minutes=5)      # df.index[-1] is forming
+    book.record_firings(_snap(df, closed_now), set())
+    forming = df.index[-1]
+    j.add_shadow(df.index[-2].isoformat(), "ETH/USD", "trend_pullback", 0, 1.0)   # a firing on T-1
+    book.mark("ETH/USD", "trend_pullback", forming.to_pydatetime(), "candidate", 0.7)
+    book.mark("ETH/USD", "vwap_reclaim", forming.to_pydatetime(), "candidate", 0.6)
+    assert all(r["confidence"] is None for r in j.pending_shadow())
+    # Bar T closes. Only if a setup really fired on T does its row get the mark; else the mark is dropped.
+    j.add_shadow(forming.isoformat(), "ETH/USD", "vwap_reclaim", 0, 1.0)
+    book.record_firings(_snap(df, forming + pd.Timedelta(minutes=5)), set())
+    rows = {(pd.Timestamp(r["signal_ts"]), r["setup"]): r for r in j.pending_shadow()}
+    assert rows[(forming, "vwap_reclaim")]["confidence"] == 0.6
+    assert rows[(df.index[-2], "trend_pullback")]["confidence"] is None
+    assert book._pending == {}
+
+
+def test_settlement_never_uses_a_forming_bar():
+    df = _bars(n=400)
+    setup = SETUPS["vwap_reclaim"]
+    j = Journal(":memory:")
+    i = len(df) - 1 - setup.max_hold_bars           # its window ends exactly on the last bar
+    j.add_shadow(df.index[i].isoformat(), "ETH/USD", setup.name, 0, 1.0)
+    book = ShadowBook(j, FEE, SLIP)
+    assert book.settle({"ETH/USD": df}, now=df.index[-1] + pd.Timedelta(minutes=2))["SETTLED"] == 0
+    assert book.settle({"ETH/USD": df}, now=df.index[-1] + pd.Timedelta(minutes=5))["SETTLED"] == 1
 
 
 def test_expired_firing_blocks_its_hold_window_like_the_backtest():
